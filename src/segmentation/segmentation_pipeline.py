@@ -13,6 +13,7 @@ All functions are designed for multi-channel, multi-z data.
 
 import os
 import numpy as np
+import tifffile
 from glob import glob
 from typing import Tuple, List, Union
 import matplotlib.pyplot as plt
@@ -25,8 +26,7 @@ from skimage.filters import threshold_otsu, threshold_multiotsu
 from skimage.filters import gaussian
 
 ########################################
-# 1) brushfire_combine_stacks
-########################################
+# 1) brushfire_combine#################
 def brushfire_combine_stacks(image_stack: np.ndarray) -> np.ndarray:
     """
     Combine 2D label slices into a unified 3D label stack by matching labels in adjacent slices.
@@ -111,22 +111,15 @@ def segment2d(img_slice: np.ndarray,
     # Normalize to [0,1]
     img_preprocessed = (img_preprocessed - img_preprocessed.min()) / (img_preprocessed.max() - img_preprocessed.min() + 1e-8)
     
-    if img_preprocessed.shape[0] > 2000:
-        labels, details = model.predict_instances_big(
-            img_preprocessed,
-            axes='YX',
-            block_size=blocksize,
-            min_overlap=200,
-            context=200,
-            prob_thresh=0.4,
-            nms_thresh=0.2,
-            show_progress=False,
-            labels_out_dtype=np.uint16
-        )
+    if img_slice.shape[0]> 2000:
+            labels, details = model.predict_instances_big(img_slice,axes='YX',
+                                                        block_size=blocksize,
+                                                        min_overlap=200,context=200,
+                                                        show_progress=False,labels_out_dtype=np.uint16)
     else:
-        labels, details = model.predict_instances(img_preprocessed)
+        labels, details = model.predict_instances(img_slice)
     labels = segmentation.clear_border(labels, buffer_size=1)
-    return labels, labels
+    return labels,labels
 
 
 ########################################
@@ -171,7 +164,7 @@ def extract_cell_features_with_markers(
     raw_multichannel: np.ndarray,
     channel_mapping: dict,
     output_size: int = 64,
-    expansion_radius: int = 5,
+    expansion_radius: int = 6,
     do_max_projection: bool = True
 ) -> list:
     """
@@ -308,25 +301,149 @@ def extract_patches_from_ring_images(
         })
     return cell_patches
 
+########################################
+# 8) Extracts a 3D sub-volume with markes
+########################################
+
+def extract_cell_3d_substacks_with_markers(
+    unified_stack: np.ndarray,
+    raw_multichannel: np.ndarray,
+    channel_mapping: dict,
+    expansion_radius: int = 6,
+    do_ring: bool = True
+) -> list:
+    """
+    For each cell in 'unified_stack', extract a bounding-box 3D sub-volume from
+    'raw_multichannel'. If 'do_ring' is True, we apply a 2D dilation on each
+    slice's nuclear mask to create a ring sub-volume for each marker.
+
+    unified_stack: (Z, X, Y) final segmentation after QC.
+    raw_multichannel: (Z, C, X, Y) raw data for all channels.
+    channel_mapping: e.g. {'nuclear': 0, 'CD3': 1, 'CD25': 2}
+    expansion_radius: how many pixels to dilate each slice's nuclear mask for the ring.
+    do_ring: if True, we multiply each marker by the expanded nuclear mask per slice.
+
+    Returns a list of dict, each dict representing one cell:
+       {
+         'cell_id': int,
+         'zrange': (z_min, z_max),
+         'markers': {
+            marker_name: 3D NumPy array of shape (z_count, x_sub, y_sub),
+            ...
+         },
+         'nuclear_3d': 3D array for the nuclear channel if you want it
+       }
+    """
+    import numpy as np
+    from skimage.morphology import disk, binary_dilation
+
+    cell_3d_data = []
+    labels = np.unique(unified_stack)
+    labels = labels[labels > 0]
+
+    for cell_id in labels:
+        z_idx, x_idx, y_idx = np.where(unified_stack == cell_id)
+        if len(z_idx) == 0:
+            continue
+
+        z_min, z_max = np.min(z_idx), np.max(z_idx)
+        x_min, x_max = np.min(x_idx), np.max(x_idx)
+        y_min, y_max = np.min(y_idx), np.max(y_idx)
+
+        # 3D bounding box sub-stack
+        cell_seg_3d = (unified_stack[z_min:z_max+1, x_min:x_max+1, y_min:y_max+1] == cell_id).astype(np.uint8)
+        sub_volume = raw_multichannel[z_min:z_max+1, :, x_min:x_max+1, y_min:y_max+1]  # shape: (Z_range, C, x_sub, y_sub)
+
+        # We'll store a dict for each marker
+        cell_dict = {
+            'cell_id': int(cell_id),
+            'zrange': (z_min, z_max),
+            'markers': {},
+            # e.g. if we want the raw nuclear channel as well:
+            'nuclear_3d': None
+        }
+
+        # Optionally store the nuclear sub-volume if you like
+        nuc_ch = channel_mapping['nuclear']
+        cell_dict['nuclear_3d'] = sub_volume[:, nuc_ch, :, :]  # shape (z_count, x_sub, y_sub)
+
+        # For each marker (except 'nuclear'), we create a 3D array, slice by slice
+        for marker_name, ch_idx in channel_mapping.items():
+            if marker_name == 'nuclear':
+                continue
+
+            # shape: (z_count, x_sub, y_sub)
+            marker_3d = sub_volume[:, ch_idx, :, :].copy()
+
+            if do_ring:
+                # For each z-slice in the bounding box, expand the nuclear seg patch in 2D
+                # and multiply the marker by that ring mask
+                ring_3d = np.zeros_like(marker_3d, dtype=marker_3d.dtype)
+                selem = disk(expansion_radius)
+                for zz in range(marker_3d.shape[0]):
+                    slice_seg = cell_seg_3d[zz]  # shape (x_sub, y_sub)
+                    # dilate
+                    expanded = binary_dilation(slice_seg, selem)
+                    ring_3d[zz] = marker_3d[zz] * expanded
+                marker_3d = ring_3d  # use ring data
+
+            cell_dict['markers'][marker_name] = marker_3d
+
+        cell_3d_data.append(cell_dict)
+
+    return cell_3d_data
+
+
 
 ########################################
-# 8) run_segmentation_pipeline (skeleton)
+# 9) Save 3D sub-volume into multiple 2D TIFF slices
 ########################################
-def run_segmentation_pipeline(
-    path_to_input: str,
-    path_to_output: str,
-    model_path: str
+def save_cell_3d_substacks(
+    cell_3d_data: list,
+    output_dir: str,
+    save_as_3d_tiff: bool = False
 ):
     """
-    Skeleton function showing how to orchestrate the steps.
+    Saves the 3D data returned by extract_cell_3d_substacks_with_markers.
+    If save_as_3d_tiff=False, we save each z-slice as a separate 2D .tif:
+        cell_1_CD3_z0.tif, cell_1_CD3_z1.tif, ...
+    If save_as_3d_tiff=True, we save one 3D TIF stack: cell_1_CD3.tif with shape (Z, X, Y).
+
+    cell_3d_data: list of dicts from extract_cell_3d_substacks_with_markers
+    output_dir: where to put images
     """
-    model = StarDist2D(None, name='mymodel', basedir=model_path)
-    # 1) Load volume from path_to_input.
-    # 2) Segment nuclear channel: unified_stack = segment_3d_volume(nuc_volume, model)
-    # 3) Optionally apply QC using functions from qc_segmentation.py.
-    # 4) Extract cell features with markers:
-    #    cell_features = extract_cell_features_with_markers(unified_stack, raw_multichannel, channel_mapping, ...)
-    # 5) Alternatively, compute global ring images and extract patches:
-    #    ring_images = compute_ring_images(unified_stack, raw_multichannel, channel_mapping, expansion_radius)
-    #    cell_patches = extract_patches_from_ring_images(unified_stack, ring_images, output_size)
-    pass
+
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir, exist_ok=True)
+
+    for cell_dict in cell_3d_data:
+        cell_id = cell_dict['cell_id']
+        # Optionally, you could create a subfolder for each cell
+        cell_folder = os.path.join(output_dir, f"cell_{cell_id}")
+        os.makedirs(cell_folder, exist_ok=True)
+
+        # Save nuclear 3D if you want:
+        # If save_as_3d_tiff is True, we do a single volume
+        if save_as_3d_tiff:
+            nuc_3d_path = os.path.join(cell_folder, f"cell_{cell_id}_nuclear_3d.tif")
+            tifffile.imwrite(nuc_3d_path, cell_dict['nuclear_3d'].astype(np.float32))
+        else:
+            # slice by slice
+            for z in range(cell_dict['nuclear_3d'].shape[0]):
+                slice_2d = cell_dict['nuclear_3d'][z]
+                nuc_2d_path = os.path.join(cell_folder, f"cell_{cell_id}_nuclear_z{z}.tif")
+                tifffile.imwrite(nuc_2d_path, slice_2d.astype(np.float32))
+
+        # Save each marker
+        for marker_name, vol_3d in cell_dict['markers'].items():
+            if save_as_3d_tiff:
+                # single 3D TIF for this marker
+                marker_out = os.path.join(cell_folder, f"cell_{cell_id}_{marker_name}.tif")
+                tifffile.imwrite(marker_out, vol_3d.astype(np.float32))
+            else:
+                # slice by slice
+                for z in range(vol_3d.shape[0]):
+                    marker_slice = vol_3d[z]
+                    marker_2d_path = os.path.join(cell_folder, f"cell_{cell_id}_{marker_name}_z{z}.tif")
+                    tifffile.imwrite(marker_2d_path, marker_slice.astype(np.float32))
+

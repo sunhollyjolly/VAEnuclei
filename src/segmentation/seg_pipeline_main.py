@@ -161,6 +161,7 @@ def run_segmentation_pipeline(
     channel_mapping: Dict[str, int] | None = None,
     # prediction/runtime
     blocksize: int = 1024,
+    cd3_intensity_threshold: float = 1600.0,     # <-- set default to 1600
     save_3d_as_tiffstack: bool = False,          # reserved; single planes preferred
     debug: bool = False,
     recursive: bool = True,
@@ -169,10 +170,12 @@ def run_segmentation_pipeline(
     gates: Optional[QCGates] = None,             # user-provided QC gates
     normalize_channels: bool = False,
     save_stacked_channels: bool = False,
-    save_only_nuclear_slices: bool = False,      # <-- set False to keep slices where only expanded masks exist
-    # Per-channel mask control (3D crops): override expansion/ring by channel
+    save_only_nuclear_slices: bool = False,      # keep slices even if only expanded masks exist
+    # Per-channel mask control (3D crops): override expansion by channel
     per_channel_expansion: Optional[Dict[str, int]] = None,   # e.g. {'CD3': 12}
-    per_channel_ring: Optional[Dict[str, bool]] = None,       # e.g. {'CD3': False}
+    per_channel_ring: Optional[Dict[str, bool]] = None,       # ignored (no donut)
+    # NEW: CD3 post-processing (fill the ring hole using DAPI)
+    nuclear_fill_dilate_px: int = 3,             # <-- union Otsu with DAPI mask dilated by N px
 ) -> None:
     """
     Scan `folder_path`, segment each file, and write outputs into `results_root`
@@ -228,21 +231,23 @@ def run_segmentation_pipeline(
         print(f"\n[INFO] Processing file: {fpath}")
         print(f"      Results => {out_dir}")
         process_single_file(
-            input_file=fpath,
-            output_dir=out_dir,
-            sd_model=sd_model,
-            channel_mapping=channel_mapping,
-            expansion_radius=expansion_radius,
-            output_size=output_size,
-            blocksize=blocksize,
-            gates=gates,
-            normalize_channels=normalize_channels,
-            save_stacked_channels=save_stacked_channels,
-            save_only_nuclear_slices=save_only_nuclear_slices,
-            per_channel_expansion=per_channel_expansion,
-            per_channel_ring=per_channel_ring,
-            debug=debug,
-        )
+        input_file=fpath,
+        output_dir=out_dir,
+        sd_model=sd_model,
+        channel_mapping=channel_mapping,
+        expansion_radius=expansion_radius,
+        output_size=output_size,
+        blocksize=blocksize,
+        gates=gates,
+        normalize_channels=normalize_channels,
+        save_stacked_channels=save_stacked_channels,
+        save_only_nuclear_slices=save_only_nuclear_slices,
+        per_channel_expansion=per_channel_expansion,
+        per_channel_ring=per_channel_ring,
+        cd3_intensity_threshold=cd3_intensity_threshold,   # <-- ADD
+        nuclear_fill_dilate_px=nuclear_fill_dilate_px,     # <-- ADD
+        debug=debug,
+    )
         print(f"[INFO] Done with {fpath}\n")
 
     print(f"[INFO] All files processed.")
@@ -262,8 +267,11 @@ def process_single_file(
     save_only_nuclear_slices: bool,
     per_channel_expansion: Optional[Dict[str, int]],
     per_channel_ring: Optional[Dict[str, bool]],
+    cd3_intensity_threshold: float,              # <-- NEW
+    nuclear_fill_dilate_px: int,                 # <-- NEW
     debug: bool = False,
 ) -> None:
+
     os.makedirs(output_dir, exist_ok=True)
     seg_root = os.path.join(output_dir, "segmentation")
     os.makedirs(seg_root, exist_ok=True)
@@ -310,14 +318,17 @@ def process_single_file(
     # ── Per-cell crops (3D) using channel-aware masks ─────────────────────────
     print("[INFO] Building per-cell 3D crops (channel-aware masks)…")
     cells = extract_cell_3d_substacks_with_markers(
-        unified_stack=kept_labels,                   # kept only (reindexed)
-        raw_multichannel=raw_data,                   # (Z,C,Y,X)
-        channel_mapping=channel_mapping,
-        expansion_radius=int(expansion_radius) if expansion_radius is not None else 0,
-        per_channel_expansion=per_channel_expansion, # e.g. {'CD3': 12}
-        per_channel_ring=per_channel_ring,           # e.g. {'CD3': False} for non-donut
-        normalize_channels=normalize_channels,
-    )
+    unified_stack=kept_labels,                   # kept only (reindexed)
+    raw_multichannel=raw_data,                   # (Z,C,Y,X)
+    channel_mapping=channel_mapping,
+    expansion_radius=int(expansion_radius) if expansion_radius is not None else 0,
+    per_channel_expansion=per_channel_expansion, # e.g. {'CD3': 12}
+    per_channel_ring=per_channel_ring,           # ignored (no donut)
+    normalize_channels=normalize_channels,
+    cd3_intensity_threshold=cd3_intensity_threshold,  # <-- ADD
+    nuclear_fill_dilate_px=nuclear_fill_dilate_px,    # <-- ADD
+)
+
 
     # Save crops (per-Z planes); optional stacked channels if requested
     out_raw_dir  = os.path.join(seg_root, "cell_patches", "raw_single_channel")

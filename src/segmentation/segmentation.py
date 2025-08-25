@@ -31,7 +31,8 @@ from tifffile import imsave
 from skimage.filters import gaussian, threshold_multiotsu
 from skimage.segmentation import clear_border, expand_labels
 from skimage.measure import regionprops_table, regionprops
-
+from skimage.filters import threshold_otsu                   
+from skimage.morphology import binary_dilation, disk   
 try:
     from stardist.models import StarDist2D
 except Exception:  # make StarDist optional for import-time
@@ -481,9 +482,12 @@ def extract_cell_3d_substacks_with_markers(
     channel_mapping: Dict[str, int],           # {'nuclear': 0, 'H3K27AC':1, 'CD3':2, ...}
     expansion_radius: int = 0,                 # default dilation if not overridden per-channel
     per_channel_expansion: Optional[Dict[str, int]] = None,  # e.g. {'CD3': 12}
-    per_channel_ring: Optional[Dict[str, bool]] = None,      # e.g. {'CD3': True} → donut
+    per_channel_ring: Optional[Dict[str, bool]] = None,      # ignored (no donut)
     normalize_channels: bool = False,
     norm_percentiles: Tuple[float, float] = (1.0, 99.9),
+    # NEW: CD3 post-processing controls (wired from pipeline)
+    cd3_intensity_threshold: float = 1600.0,   # mean < thr -> blank
+    nuclear_fill_dilate_px: int = 3,           # union Otsu with (dilated) DAPI mask
 ) -> List[dict]:
     """
     Builds a dict per cell containing 3D crops for nuclear + markers, with masks.
@@ -557,13 +561,57 @@ def extract_cell_3d_substacks_with_markers(
         for name, ch in channel_mapping.items():
             if name == 'nuclear':
                 continue
-            vol = raw_multichannel[:, int(ch)]
-            crop = vol[z0:z1, y0:y1, x0:x1]
-            mask = marker_masks[name][z0:z1, y0:y1, x0:x1].astype(np.uint8)
-            cell['markers'][name] = maybe_norm(crop * mask)     # ← raw × expanded mask (solid)
-            cell['marker_masks_3d'][name] = mask
 
-        cells.append(cell)
+            name_l = str(name).lower()
+            vol = raw_multichannel[:, int(ch)]
+            crop = vol[z0:z1, y0:y1, x0:x1].astype(np.float32)             # (Zc, Yc, Xc)
+            vic_mask = marker_masks[name][z0:z1, y0:y1, x0:x1].astype(bool)  # expanded vicinity
+
+            if name_l == 'cd3':
+                # --- CD3: hard mean-gate per plane + Otsu + DAPI-fill, constrained by vicinity ---
+                Zc = crop.shape[0]
+                out = np.zeros_like(crop, dtype=np.float32)
+                nuc_local = cell['nuclear_mask_3d'].astype(bool)            # (Zc, Yc, Xc) within bbox
+
+                # optional 2D dilation of nuclear mask
+                if nuclear_fill_dilate_px > 0:
+                    se = disk(int(nuclear_fill_dilate_px))
+                else:
+                    se = None
+
+                for zz in range(Zc):
+                    plane = crop[zz]
+                    mean_val = float(plane.mean())
+                    if mean_val < float(cd3_intensity_threshold):
+                        # below background threshold → blank slice
+                        continue
+
+                    # binary Otsu on raw plane
+                    thr = threshold_otsu(plane)
+                    otsu_fg = plane > thr
+
+                    # dilated DAPI fill (to soften inner hole)
+                    if se is not None:
+                        nuc_fill = binary_dilation(nuc_local[zz], footprint=se)
+                    else:
+                        nuc_fill = nuc_local[zz]
+
+                    # final mask: (Otsu OR nuc_fill) constrained by vicinity expansion (no donut)
+                    final_mask = (otsu_fg | nuc_fill) & vic_mask[zz]
+
+                    out[zz] = plane * final_mask.astype(np.float32)
+
+                cell['markers'][name] = maybe_norm(out)
+                cell['marker_masks_3d'][name] = (out > 0).astype(np.uint8)  # effective mask of what was kept
+
+            else:
+                # default for non-CD3 markers: raw × expanded solid mask
+                m = (crop * vic_mask.astype(np.float32))
+                cell['markers'][name] = maybe_norm(m)
+                cell['marker_masks_3d'][name] = vic_mask.astype(np.uint8)
+
+
+                cells.append(cell)
 
     return cells
 

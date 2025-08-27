@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-seg_pipeline_main.py — Middle‑Z QC pipeline, save‑only‑passed
+seg_pipeline_main.py — Middle-Z QC pipeline, save-only-passed
 
 End-to-end nuclear-anchored segmentation for an entire folder.
 
@@ -8,21 +8,19 @@ Workflow
 --------
 1) Load .tif/.tiff/.nd2 as (Z, C, Y, X)
 2) StarDist2D per-slice segmentation (nuclear) → unify across Z via IoU brushfire
-3) Middle‑slice 2D area gate + 3D gates on labels that touch the middle slice:
+3) Middle-slice 2D area gate + 3D gates on labels that touch the middle slice:
    - Z occupancy (min, optional max)
    - Voxel volume (min, optional max)
-4) Save ONLY QC‑passed cells:
+4) Save ONLY QC-passed cells:
    - kept-only label stack
-   - per‑cell 3D crops (nuclear + markers) with channel-aware masks
+   - per-cell 3D crops (nuclear + markers) with channel-aware masks
    - minimal features CSV
+   - (integrated) Chromark feature extraction + robust surface marker calls
 
 Debug artifacts (always saved; if debug=True also shown inline)
 ---------------------------------------------------------------
 <...>/segmentation/_debug/
-  - overlay.png         : filled, color-coded middle-slice overlay
-  - hist_area.png       : 2D area histogram (middle Z)
-  - hist_vox.png        : 3D voxel histogram (labels touching middle Z)
-  - summary.json        : counts and gates used
+  - overlay.png, hist_area.png, hist_vox.png, summary.json
 
 Outputs (per input file)
 ------------------------
@@ -32,6 +30,7 @@ Outputs (per input file)
   ├─ cell_patches/
   │   ├─ raw_single_channel/…             (per-Z planes: nuclear + markers)
   │   └─ masks/…                          (2D_nuclear_mask_* per Z)
+  ├─ marker_labels.csv                    (from integrated Chromark extraction)
   └─ _debug/…                             (see above)
 """
 
@@ -39,12 +38,12 @@ from __future__ import annotations
 
 import os
 import glob
+from pathlib import Path
 from typing import Union, Dict, List, Optional
 
 import numpy as np
 import tifffile
 from tifffile import TiffFileError
-
 from stardist.models import StarDist2D
 
 # Segmentation/QC utilities
@@ -55,6 +54,100 @@ from .segmentation import (
     save_cell_outputs_split,
     QCGates,
 )
+
+
+# =============================================================================
+# Feature-extraction integration helpers
+# =============================================================================
+
+def _detect_epigenetic_marker_from_seg(seg_root: str) -> str | None:
+    """
+    Inspect per-cell raw filenames to decide epigenetic marker.
+    Returns 'H3K27Ac', 'H3K9me3', or None.
+
+    Note: filenames come from `channel_mapping` keys used during saving.
+    If you mislabel the epigenetic channel in `channel_mapping`, detection will
+    reflect that name.
+    """
+    raw_root = Path(seg_root) / "cell_patches" / "raw_single_channel"
+    if not raw_root.exists():
+        return None
+    k27 = k9 = 0
+    # check a few cells for speed/robustness
+    for d in sorted(raw_root.glob("cell_*"), key=lambda p: int(p.name.split("_")[-1]))[:5]:
+        for f in d.glob("*.tif"):
+            fn = f.name.lower()
+            if "_h3k27ac_" in fn:
+                k27 += 1
+            elif "_h3k9me3_" in fn:
+                k9 += 1
+    if k27 == k9 == 0:
+        return None
+    return "H3K27Ac" if k27 >= k9 else "H3K9me3"
+
+
+def _run_chromark_features(seg_root: str, qc_passed_count: int) -> None:
+    """
+    Run Chromark-style feature extraction for this segmentation folder.
+    Skips automatically if no QC-passed cells.
+    """
+    if qc_passed_count <= 0:
+        print("[INFO] No QC-passed cells → skipping Chromark feature extraction.")
+        return
+
+    try:
+        from src.feature_extraction.chromark_feature_extraction import (
+            run_chromark_extraction, ChromarkParams
+        )
+    except Exception as e:
+        print(f"[WARN] Feature extractor not available: {e}")
+        return
+
+    epi = _detect_epigenetic_marker_from_seg(seg_root)
+    # You can list multiple surface markers; extractor will keep only those present per cell
+    surface_markers = ("CD3",) if epi is None else ("CD3", epi)
+    if epi is None:
+        print(f"[WARN] {seg_root}: could not detect epigenetic marker; proceeding with markers={surface_markers}")
+    else:
+        print(f"[INFO] {seg_root}: detected epigenetic marker → {epi}")
+
+    # Use ONLY fields supported by your ChromarkParams
+    FE_PARAMS = ChromarkParams(
+        surface_markers=surface_markers,
+        ring_px_2d=4,
+        outer_ring_px_2d=6,
+        ring_vox_3d=1,
+        ring_for_rel=True,
+        ring_border_max_frac=0.33,
+        z_min_run_len=3,
+        posterior_cut=0.40,
+        enrichment_floor=0.03,
+        coverage_frac_min=0.10,
+        topk_for_fit=2,
+        median_smooth_z=3,
+        voxel_size=(0.5, 0.1625, 0.1625),
+        use_log1p=True,
+        rdp_bins=10,
+        min_size_vox=200,
+    )
+
+    try:
+        print(f"[RUN ] Chromark features → {seg_root}")
+        feats_df, labels_df = run_chromark_extraction(
+            seg_dir=seg_root,
+            params=FE_PARAMS,
+            drop_qc_failed=True,   # keep only QC-passed rows
+        )
+        print(f"[OK  ] {Path(seg_root)/'nuclear_features.csv'}  rows={len(feats_df)}")
+        print(f"[OK  ] {Path(seg_root)/'marker_labels.csv'}    rows={len(labels_df)}")
+        meta_p = Path(seg_root) / "marker_labels.meta.json"
+        if meta_p.exists():
+            import json
+            with open(meta_p) as f:
+                print("       thresholds:", json.load(f))
+    except Exception as e:
+        print(f"[WARN] Chromark feature extraction failed for {seg_root}: {e}")
+
 
 # =============================================================================
 # I/O helpers
@@ -147,6 +240,7 @@ def _load_image_4d(path: str) -> np.ndarray:
     else:
         raise TiffFileError(f"Unsupported extension: {ext}")
 
+
 # =============================================================================
 # Pipeline
 # =============================================================================
@@ -161,7 +255,7 @@ def run_segmentation_pipeline(
     channel_mapping: Dict[str, int] | None = None,
     # prediction/runtime
     blocksize: int = 1024,
-    cd3_intensity_threshold: float = 1600.0,     # <-- set default to 1600
+    cd3_intensity_threshold: float = 1600.0,     # default used by mask-builder
     save_3d_as_tiffstack: bool = False,          # reserved; single planes preferred
     debug: bool = False,
     recursive: bool = True,
@@ -174,8 +268,8 @@ def run_segmentation_pipeline(
     # Per-channel mask control (3D crops): override expansion by channel
     per_channel_expansion: Optional[Dict[str, int]] = None,   # e.g. {'CD3': 12}
     per_channel_ring: Optional[Dict[str, bool]] = None,       # ignored (no donut)
-    # NEW: CD3 post-processing (fill the ring hole using DAPI)
-    nuclear_fill_dilate_px: int = 3,             # <-- union Otsu with DAPI mask dilated by N px
+    # CD3 post-processing (fill the ring hole using DAPI)
+    nuclear_fill_dilate_px: int = 3,             # union Otsu with DAPI mask dilated by N px
 ) -> None:
     """
     Scan `folder_path`, segment each file, and write outputs into `results_root`
@@ -187,7 +281,6 @@ def run_segmentation_pipeline(
     • Epigenetic markers → keep default `expansion_radius=0`
     • Surface markers   → pass `per_channel_expansion={'CD3': <px>, ...}`
       For *non-donut* behavior (raw * expanded mask), set `per_channel_ring[name]=False`.
-      If you actually want a donut, set the ring flag True.
     """
     if channel_mapping is None or 'nuclear' not in channel_mapping:
         raise ValueError("channel_mapping must contain 'nuclear', e.g. {'nuclear':0,'H3K9me3':1,'CD3':2}")
@@ -199,7 +292,7 @@ def run_segmentation_pipeline(
     gates = gates or QCGates()  # defaults
 
     if debug:
-        print("[DEBUG] Middle‑Z QC pipeline enabled.")
+        print("[DEBUG] Middle-Z QC pipeline enabled.")
 
     print(f"[INFO] Searching for files in: {folder_path}")
     pattern = os.path.join(folder_path, "**") if recursive else os.path.join(folder_path, "*")
@@ -231,23 +324,23 @@ def run_segmentation_pipeline(
         print(f"\n[INFO] Processing file: {fpath}")
         print(f"      Results => {out_dir}")
         process_single_file(
-        input_file=fpath,
-        output_dir=out_dir,
-        sd_model=sd_model,
-        channel_mapping=channel_mapping,
-        expansion_radius=expansion_radius,
-        output_size=output_size,
-        blocksize=blocksize,
-        gates=gates,
-        normalize_channels=normalize_channels,
-        save_stacked_channels=save_stacked_channels,
-        save_only_nuclear_slices=save_only_nuclear_slices,
-        per_channel_expansion=per_channel_expansion,
-        per_channel_ring=per_channel_ring,
-        cd3_intensity_threshold=cd3_intensity_threshold,   # <-- ADD
-        nuclear_fill_dilate_px=nuclear_fill_dilate_px,     # <-- ADD
-        debug=debug,
-    )
+            input_file=fpath,
+            output_dir=out_dir,
+            sd_model=sd_model,
+            channel_mapping=channel_mapping,
+            expansion_radius=expansion_radius,
+            output_size=output_size,
+            blocksize=blocksize,
+            gates=gates,
+            normalize_channels=normalize_channels,
+            save_stacked_channels=save_stacked_channels,
+            save_only_nuclear_slices=save_only_nuclear_slices,
+            per_channel_expansion=per_channel_expansion,
+            per_channel_ring=per_channel_ring,
+            cd3_intensity_threshold=cd3_intensity_threshold,
+            nuclear_fill_dilate_px=nuclear_fill_dilate_px,
+            debug=debug,
+        )
         print(f"[INFO] Done with {fpath}\n")
 
     print(f"[INFO] All files processed.")
@@ -267,8 +360,8 @@ def process_single_file(
     save_only_nuclear_slices: bool,
     per_channel_expansion: Optional[Dict[str, int]],
     per_channel_ring: Optional[Dict[str, bool]],
-    cd3_intensity_threshold: float,              # <-- NEW
-    nuclear_fill_dilate_px: int,                 # <-- NEW
+    cd3_intensity_threshold: float,
+    nuclear_fill_dilate_px: int,
     debug: bool = False,
 ) -> None:
 
@@ -294,8 +387,8 @@ def process_single_file(
     nuc_idx = int(channel_mapping['nuclear'])
     nuc_volume = raw_data[:, nuc_idx, :, :]   # (Z, Y, X)
 
-    # ── QC + segmentation (does its own StarDist pass & unification) ─────────
-    print("[INFO] Applying Middle‑Z QC + 3D gates (touch‑middle)…")
+    # ── QC + segmentation ─────────────────────────────────────────
+    print("[INFO] Applying Middle-Z QC + 3D gates (touch-middle)…")
     kept_labels, qc_summary = middle_qc_and_3d_gates(
         nuc=nuc_volume,                 # (Z,Y,X)
         sd_model=sd_model,
@@ -305,7 +398,7 @@ def process_single_file(
         blocksize=blocksize,
     )
     if per_channel_ring and any(per_channel_ring.values()):
-        print("[INFO] Ring masks are disabled. Using filled expanded masks for all markers.")
+        print("[INFO] Donut rings are disabled here; using filled expanded masks for all markers.")
 
     # Save final kept-only label stack
     seg_path = os.path.join(seg_root, "segmentation_final.tif")
@@ -315,20 +408,19 @@ def process_single_file(
           f"(touch-middle total={qc_summary['total_touch_mid']}, "
           f"failZ={qc_summary['failZ']}, failVol={qc_summary['failVol']})")
 
-    # ── Per-cell crops (3D) using channel-aware masks ─────────────────────────
+    # ── Per-cell crops (3D) using channel-aware masks ─────────────
     print("[INFO] Building per-cell 3D crops (channel-aware masks)…")
     cells = extract_cell_3d_substacks_with_markers(
-    unified_stack=kept_labels,                   # kept only (reindexed)
-    raw_multichannel=raw_data,                   # (Z,C,Y,X)
-    channel_mapping=channel_mapping,
-    expansion_radius=int(expansion_radius) if expansion_radius is not None else 0,
-    per_channel_expansion=per_channel_expansion, # e.g. {'CD3': 12}
-    per_channel_ring=per_channel_ring,           # ignored (no donut)
-    normalize_channels=normalize_channels,
-    cd3_intensity_threshold=cd3_intensity_threshold,  # <-- ADD
-    nuclear_fill_dilate_px=nuclear_fill_dilate_px,    # <-- ADD
-)
-
+        unified_stack=kept_labels,                   # kept only (reindexed)
+        raw_multichannel=raw_data,                   # (Z,C,Y,X)
+        channel_mapping=channel_mapping,
+        expansion_radius=int(expansion_radius) if expansion_radius is not None else 0,
+        per_channel_expansion=per_channel_expansion, # e.g. {'CD3': 12}
+        per_channel_ring=per_channel_ring,           # ignored (no donut in saver)
+        normalize_channels=normalize_channels,
+        cd3_intensity_threshold=cd3_intensity_threshold,
+        nuclear_fill_dilate_px=nuclear_fill_dilate_px,
+    )
 
     # Save crops (per-Z planes); optional stacked channels if requested
     out_raw_dir  = os.path.join(seg_root, "cell_patches", "raw_single_channel")
@@ -343,7 +435,7 @@ def process_single_file(
         save_only_nuclear_slices=bool(save_only_nuclear_slices),
     )
 
-    # ── Minimal features CSV (filled ROI means for kept labels; optional) ─────
+    # ── Minimal features CSV (filled ROI means for kept labels) ───
     csv_path = os.path.join(seg_root, "cell_features.csv")
     cell_features_2d = extract_cell_features_with_markers(
         unified_stack=kept_labels,             # (Z,Y,X) kept-only (reindexed)
@@ -362,3 +454,7 @@ def process_single_file(
             ]
             f.write(",".join(row) + "\n")
     print(f"[INFO] Filled-ROI features => {csv_path}")
+
+    # --- Integrated Chromark feature extraction (skip if no QC-passed cells) ---
+    qc_passed = int(qc_summary.get("keep3d", 0))
+    _run_chromark_features(seg_root=seg_root, qc_passed_count=qc_passed)

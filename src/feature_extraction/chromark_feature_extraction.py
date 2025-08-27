@@ -17,11 +17,10 @@ from skimage.measure import regionprops_table, regionprops, marching_cubes, mesh
 # =========================
 # Parameters & small utils
 # =========================
-
 @dataclass
 class ChromarkParams:
     # ---- surface marker logic (works for CD3/CD4/CD8/...) ----
-    surface_markers: Tuple[str, ...] = ("CD3", "CD4", "CD8")
+    surface_markers: Tuple[str, ...] = ("CD3", "CD4", "CD8", "CD14", "CD25", "CD69", "CD19")
     ring_px_2d: int = 4                  # membrane ring width (pixels) per-slice
     ring_vox_3d: int = 1                 # 3D ring width (voxels) for summaries
     outer_ring_px_2d: int = 6            # background ring width outside membrane
@@ -389,19 +388,49 @@ def _assemble_label_stack_from_masks(masks_cell_dir: str) -> np.ndarray:
         raise RuntimeError(f"No mask TIFFs found in {masks_cell_dir}")
     return _read_stack(files) > 0  # (Z,Y,X) bool
 
+# put near other small utils / loaders
+CHAN_SYNONYMS = {
+    "nuclear": ["nuclear", "dapi", "dna"],
+}
+
 def _load_channel_stack(raw_cell_dir: str, cell_id: int, name: str) -> Optional[np.ndarray]:
-    # prefer processed_single_channel if present
+    """
+    Load stack by channel name; case-insensitive; honors synonyms for 'nuclear'.
+    Looks in raw_single_channel/<cell_X> and processed_single_channel/<cell_X> (if present).
+    """
     parent = os.path.dirname(raw_cell_dir)
     proc_root = os.path.join(parent.replace("raw_single_channel", ""), "processed_single_channel")
     search_roots = [raw_cell_dir]
     if os.path.isdir(proc_root):
-        search_roots.insert(0, os.path.join(proc_root, os.path.basename(raw_cell_dir)))  # same cell_XX
+        search_roots.insert(0, os.path.join(proc_root, os.path.basename(raw_cell_dir)))
+
+    candidates = [name]
+    if name.lower() in CHAN_SYNONYMS:
+        candidates = CHAN_SYNONYMS[name.lower()]
+
     for root in search_roots:
-        flist = [os.path.join(root, f) for f in os.listdir(root)
-                 if f.startswith(f"{cell_id}_{name}_") and f.endswith(".tif")]
-        if flist:
-            return _read_stack(flist)
+        if not os.path.isdir(root):
+            continue
+        # collect any files matching {cellid}_{cand}_{z}.tif (case-insensitive)
+        files = []
+        flist = os.listdir(root)
+        for cand in candidates:
+            pat = re.compile(rf"^{cell_id}_{cand}_(\d+)\.tif$", flags=re.IGNORECASE)
+            for fname in flist:
+                if pat.match(fname):
+                    files.append(os.path.join(root, fname))
+        if files:
+            return _read_stack(files)
     return None
+
+def _load_first_available(raw_cell_dir: str, cell_id: int, names: List[str]) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """Try a list of channel names; return (stack, chosen_name) for the first found, else (None, None)."""
+    for nm in names:
+        stk = _load_channel_stack(raw_cell_dir, cell_id, nm)
+        if stk is not None:
+            return stk, nm
+    return None, None
+
 
 def extract_features_for_cell(cell_id: int,
                               masks_cell_dir: str,
@@ -417,10 +446,14 @@ def extract_features_for_cell(cell_id: int,
     Z = mask_z.shape[0]
     mid = _middle_z(Z)
 
-    dapi = _load_channel_stack(raw_cell_dir, cell_id, "nuclear")
+    # --- DAPI / nuclear (robust to 'nuclear'/'DAPI'/'dna')
+    dapi, _dapi_name = _load_first_available(raw_cell_dir, cell_id, ["nuclear", "DAPI", "dna"])
     if dapi is None:
-        raise RuntimeError(f"Missing DAPI stack for cell {cell_id}")
-    h3 = _load_channel_stack(raw_cell_dir, cell_id, "H3K9me3")
+        raise RuntimeError(f"Missing nuclear/DAPI stack for cell {cell_id}")
+
+    # --- epigenetic marker: accept either H3K9me3 or H3K27Ac
+    h3, epi_name = _load_first_available(raw_cell_dir, cell_id, ["H3K9me3", "H3K27Ac"])
+    epi_tag = epi_name.lower() if epi_name is not None else None
 
     # sanitize nucleus mask
     mask_z = morphology.remove_small_objects(mask_z, min_size=params.min_size_vox)
@@ -436,33 +469,31 @@ def extract_features_for_cell(cell_id: int,
     dna2d = float(f_dna_2d.get("mean_dna_2d_int", np.nan))
     dna3d = float(f_dna_3d.get("mean_dna_3d_int", np.nan))
 
-    # --- H3K9me3 (epi marker): features only (no binarization)
-    f_h3_3d, f_h3_2d = {}, {}
-    if h3 is not None:
-        f_h3_3d = describe_image_intensities(h3, "h3k9me3_3d", mask_z)
-        f_h3_2d = describe_image_intensities(h3.max(axis=0), "h3k9me3_2d", mask_z.max(axis=0))
+        # --- epigenetic (features only; no binarization)
+    f_epi_3d, f_epi_2d = {}, {}
+    if h3 is not None and epi_tag is not None:
+        f_epi_3d = describe_image_intensities(h3, f"{epi_tag}_3d", mask_z)
+        f_epi_2d = describe_image_intensities(h3.max(axis=0), f"{epi_tag}_2d", mask_z.max(axis=0))
 
-    # --- Surface markers (generic)
-    # discover available channels in this cell folder
+    # --- Surface markers (generic) — case-insensitive discovery
     avail_markers = set()
     for f in os.listdir(raw_cell_dir):
         m = re.match(rf"^{cell_id}_(\w+)_\d+\.tif$", f, flags=re.IGNORECASE)
-        if m: avail_markers.add(m.group(1))
-    surface_to_use = [m for m in params.surface_markers if m in avail_markers]
+        if m:
+            avail_markers.add(m.group(1).upper())
 
+    surface_to_use = [sm for sm in params.surface_markers if sm.upper() in avail_markers]
     surface_series: Dict[str, Dict[str, np.ndarray]] = {}
     surface_mid_rel: Dict[str, float] = {}
 
-    # common 2D mask at mid for features
     nuc_mid = mask_z[mid]
     ring_mid = _ring_mask_2d(nuc_mid, params.ring_px_2d)
 
     for sm in surface_to_use:
         stk = _load_channel_stack(raw_cell_dir, cell_id, sm)
-        if stk is None:  # shouldn't happen since we queried avail_markers, but be safe
+        if stk is None:
             continue
 
-        # per-z enrichment series
         E, C, B = _surface_enrichment_series(
             marker_z=stk, dapi_z=dapi, nuc_z=mask_z,
             ring_px=params.ring_px_2d, outer_px=params.outer_ring_px_2d,
@@ -470,41 +501,32 @@ def extract_features_for_cell(cell_id: int,
         )
         surface_series[sm] = {"E": E, "cov": C, "border": B}
 
-        # features (2D/3D), DNA-normalized rel_* using ring for rel if requested
-        # 3D: keep both ring and in-nucleus summaries
         ring3d = _ring_mask_3d(mask_z, params.ring_vox_3d)
         feats_3d_ring = describe_image_intensities(stk, f"{sm.lower()}_ring_3d", ring3d)
         feats_3d_in   = describe_image_intensities(stk, f"{sm.lower()}_3d", mask_z)
-
         feats_2d_ring = describe_image_intensities(stk.max(axis=0), f"{sm.lower()}_ring_2d", ring_mid)
         feats_2d_in   = describe_image_intensities(stk.max(axis=0), f"{sm.lower()}_2d", nuc_mid)
 
-        # canonical rel_<sm>_*_int columns will use ring (recommended) or in-nucleus per params
         row_rel_2d = feats_2d_ring.get(f"mean_{sm.lower()}_ring_2d_int", np.nan) if params.ring_for_rel else feats_2d_in.get(f"mean_{sm.lower()}_2d_int", np.nan)
         row_rel_3d = feats_3d_ring.get(f"mean_{sm.lower()}_ring_3d_int", np.nan) if params.ring_for_rel else feats_3d_in.get(f"mean_{sm.lower()}_3d_int", np.nan)
 
         surface_mid_rel[sm] = (float(row_rel_2d) / (dna2d + 1e-9)) if np.isfinite(row_rel_2d) and np.isfinite(dna2d) else np.nan
 
-        # add both sets so you keep detailed stats
         feats_surface = {}
         feats_surface.update(feats_2d_in);   feats_surface.update(feats_2d_ring)
         feats_surface.update(feats_3d_in);   feats_surface.update(feats_3d_ring)
 
-        # DNA-normalized canonical rel columns
         feats_surface[f"rel_{sm.lower()}_2d_int"] = (float(row_rel_2d) / (dna2d + 1e-9)) if np.isfinite(row_rel_2d) and np.isfinite(dna2d) else np.nan
         feats_surface[f"rel_{sm.lower()}_3d_int"] = (float(row_rel_3d) / (dna3d + 1e-9)) if np.isfinite(row_rel_3d) and np.isfinite(dna3d) else np.nan
 
-        # attach to row via later update
-        if sm == params.surface_markers[0]:  # nothing special; we'll merge after building row base
-            first_surface_feats = feats_surface
-        # store per-marker feats dictionary to merge later under unique keys
-        for k,v in feats_surface.items():
+        # prefix non-canonical cols with marker name
+        for k, v in list(feats_surface.items()):
             feats_surface[k] = float(v) if np.isfinite(v) else np.nan
+
         if 'surface_feats_all' not in locals():
             surface_feats_all = {}
-        # prefix marker to avoid collisions (except canonical rel_* we already prefixed)
-        for k,v in feats_surface.items():
-            if k.startswith("rel_"):  # already has marker name
+        for k, v in feats_surface.items():
+            if k.startswith("rel_"):
                 surface_feats_all[k] = v
             else:
                 surface_feats_all[f"{sm.lower()}__{k}"] = v
@@ -513,7 +535,7 @@ def extract_features_for_cell(cell_id: int,
     row = {"label": int(cell_id)}
     row.update(m3d)
     row.update(f_dna_2d); row.update(f_dna_3d)
-    row.update(f_h3_2d);  row.update(f_h3_3d)
+    row.update(f_epi_2d);  row.update(f_epi_3d)
     if 'surface_feats_all' in locals():
         row.update(surface_feats_all)
 
@@ -598,10 +620,20 @@ def run_chromark_extraction(seg_dir: str,
             continue
 
     feats = pd.DataFrame(rows)
-    if feats.empty:
-        raise RuntimeError("No features extracted; check inputs.")
 
-    # QC
+    # (A) If no rows at all (e.g., no matching cell folders), write empty outputs and return
+    if feats.empty:
+        nf_csv = os.path.join(seg_dir, "nuclear_features.csv")
+        ml_csv = os.path.join(seg_dir, "marker_labels.csv")
+        pd.DataFrame(columns=["label"]).to_csv(nf_csv, index=False)
+        pd.DataFrame(columns=["label"]).to_csv(ml_csv, index=False)
+        # also write an empty meta to be explicit
+        with open(os.path.join(seg_dir, "marker_labels.meta.json"), "w") as f:
+            json.dump({}, f)
+        warnings.warn("No features extracted (no cells). Wrote empty CSVs.")
+        return feats, pd.DataFrame(columns=["label"])
+
+        # QC
     qc_path_a = os.path.join(seg_dir, "qc_results.csv")
     qc_path_b = os.path.join(seg_dir, "cell_features.csv")
     qc_df = None
@@ -609,32 +641,46 @@ def run_chromark_extraction(seg_dir: str,
         if os.path.exists(p):
             tmp = pd.read_csv(p)
             if {'label','qc_pass'}.issubset(tmp.columns):
-                qc_df = tmp[['label','qc_pass']].copy(); break
+                qc_df = tmp[['label','qc_pass']].copy()
+                break
 
     if qc_df is not None and drop_qc_failed:
         qc_df['label'] = qc_df['label'].astype(int)
         feats = feats.merge(qc_df, on='label', how='left')
-        feats = feats[feats['qc_pass']==True].copy()
+        feats = feats[feats['qc_pass'] == True].copy()
         # keep only series for passed labels
-        series_map = {int(k): v for k, v in series_map.items() if int(k) in feats['label'].astype(int).values}
-        for sm in list(topk_stat_per_marker.keys()):
-            # align lengths by filtering to passed labels
-            vals = []
-            passed_ids = feats['label'].astype(int).tolist()
-            idx_map = {int(k): i for i,k in enumerate(cell_ids)}  # original order not needed; recompute
-            # rebuild from series_map instead of previous collection to avoid mismatch
-            for lab in passed_ids:
-                SS = series_map.get(int(lab), {})
-                Ez = SS.get(sm, {}).get("E", np.array([]))
-                Ez = Ez[np.isfinite(Ez)]
-                if Ez.size == 0:
-                    vals.append(np.nan)
-                else:
-                    topk = int(min(params.topk_for_fit, Ez.size))
-                    vals.append(float(np.mean(np.sort(Ez)[-topk:])))
-            topk_stat_per_marker[sm] = vals
+        passed_ids = feats['label'].astype(int).tolist()
+        series_map = {int(k): v for k, v in series_map.items() if int(k) in passed_ids}
     else:
         feats['qc_pass'] = True
+
+    # (B) If QC dropped all rows, write empty outputs and return cleanly
+    if feats.empty:
+        nf_csv = os.path.join(seg_dir, "nuclear_features.csv")
+        ml_csv = os.path.join(seg_dir, "marker_labels.csv")
+        pd.DataFrame(columns=["label"]).to_csv(nf_csv, index=False)
+        pd.DataFrame(columns=["label"]).to_csv(ml_csv, index=False)
+        with open(os.path.join(seg_dir, "marker_labels.meta.json"), "w") as f:
+            json.dump({}, f)
+        print("[INFO] QC removed all cells → wrote empty CSVs and skipped thresholding.")
+        return feats, pd.DataFrame(columns=["label"])
+
+    # === Rebuild top-K stats *after* QC so thresholds use only passed cells ===
+    topk_stat_per_marker = {}
+    surface_markers_present = sorted({sm for d in series_map.values() for sm in d.keys()})
+    for sm in surface_markers_present:
+        vals = []
+        for lab in feats['label'].astype(int).tolist():
+            SS = series_map.get(int(lab), {}).get(sm, {})
+            Ez = SS.get("E", np.array([]))
+            Ez = Ez[np.isfinite(Ez)]
+            if Ez.size == 0:
+                vals.append(np.nan)
+            else:
+                k = int(min(params.topk_for_fit, Ez.size))
+                vals.append(float(np.mean(np.sort(Ez)[-k:])))
+        topk_stat_per_marker[sm] = vals
+    
 
     # Global thresholds per surface marker
     thr_meta: Dict[str, Dict[str, float]] = {}

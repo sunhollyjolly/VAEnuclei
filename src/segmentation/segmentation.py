@@ -60,7 +60,7 @@ class QCGates:
     vox_max: Optional[int] = 30000
 
     # Unification threshold for IoU brushfire
-    iou_link: float = 0.30
+    iou_link: float = 0.35
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "QCGates":
@@ -305,10 +305,69 @@ def middle_qc_and_3d_gates(nuc: np.ndarray,
     def z_ok(v):   return (v >= gates.z_min) and (gates.z_max is None or v <= gates.z_max)
     def vox_ok(v): return (v >= gates.vox_min) and (gates.vox_max is None or v <= gates.vox_max)
 
+    # --- automatic "too-close doublet" rejection (no user parameters) ---
+    # centroids + z-span only for labels that touch the middle slice
+    props3d = regionprops(labels_3d.astype(np.int32))
+    centroids: Dict[int, np.ndarray] = {}
+    z_span: Dict[int, Tuple[int, int]] = {}
+
+    for r in props3d:
+        lbl = int(r.label)
+        if lbl not in zocc:
+            continue
+        cz, cy, cx = r.centroid
+        centroids[lbl] = np.array([cz, cy, cx], dtype=float)
+        z0_r, y0_r, x0_r, z1_r, y1_r, x1_r = r.bbox
+        z_span[lbl] = (int(z0_r), int(z1_r) - 1)
+
+    close_to_drop: set[int] = set()
+    ids_tm = list(ids_touch_mid)
+
+    for ii in range(len(ids_tm)):
+        li = ids_tm[ii]
+        if li not in centroids:
+            continue
+        for jj in range(ii + 1, len(ids_tm)):
+            lj = ids_tm[jj]
+            if lj not in centroids:
+                continue
+
+            # require substantial overlap along Z
+            zi0, zi1 = z_span[li]
+            zj0, zj1 = z_span[lj]
+            overlap = min(zi1, zj1) - max(zi0, zj0) + 1
+            if overlap <= 0:
+                continue
+            min_span = min(zi1 - zi0 + 1, zj1 - zj0 + 1)
+            if overlap < 0.5 * min_span:
+                continue
+
+            # distance between centroids
+            d = float(np.linalg.norm(centroids[li] - centroids[lj]))
+
+            # approximate nuclear radii from volume
+            ri = (3.0 * vox[li] / (4.0 * np.pi)) ** (1.0 / 3.0)
+            rj = (3.0 * vox[lj] / (4.0 * np.pi)) ** (1.0 / 3.0)
+            r_min = min(ri, rj)
+
+            # if centers closer than ~0.8 × radius of smaller nucleus → likely doublet
+            if d < 0.8 * r_min:
+                drop = li if vox[li] <= vox[lj] else lj
+                close_to_drop.add(drop)
+
+    ids_fail_doublet = np.array(sorted(close_to_drop), dtype=int)
     ids_fail_z = np.array([i for i in ids_touch_mid if not z_ok(zocc[i])], int)
     ids_fail_vol = np.array([i for i in ids_touch_mid if not vox_ok(vox[i])], int)
 
-    ids_keep3d = np.array(sorted(set(ids_touch_mid) - set(ids_fail_z) - set(ids_fail_vol)), int)
+    ids_keep3d = np.array(
+        sorted(
+            set(ids_touch_mid)
+            - set(ids_fail_z)
+            - set(ids_fail_vol)
+            - set(ids_fail_doublet)
+        ),
+        dtype=int,
+    )
 
     # Reindex kept-only
     lut = np.zeros(int(labels_3d.max()) + 1, dtype=np.uint32)
@@ -321,7 +380,9 @@ def middle_qc_and_3d_gates(nuc: np.ndarray,
         debug_dir=debug_dir, nuc=nuc, labels_mid=labels_mid,
         ids_small=ids_small, ids_large=ids_large, ids_keep2d=ids_keep2d,
         labels_3d=labels_3d, ids_touch_mid=ids_touch_mid,
-        ids_fail_z=ids_fail_z, ids_fail_vol=ids_fail_vol, ids_keep3d=ids_keep3d,
+        ids_fail_z=ids_fail_z, ids_fail_vol=ids_fail_vol,
+        ids_fail_doublet=ids_fail_doublet,
+        ids_keep3d=ids_keep3d,
         area_mid=area_mid, vox_dict=vox, zmid=zmid, gates=gates, debug=debug
     )
 
@@ -337,6 +398,7 @@ def middle_qc_and_3d_gates(nuc: np.ndarray,
         total_touch_mid=touch_total,      # alias for compatibility
         failZ=int(ids_fail_z.size),
         failVol=int(ids_fail_vol.size),
+        failDoublet=int(ids_fail_doublet.size),
         keep3d=keep3d_n,                  # new name
         keep3D=keep3d_n,                  # alias for compatibility
         area_min_px2=float(a_min),
@@ -354,7 +416,8 @@ def middle_qc_and_3d_gates(nuc: np.ndarray,
               f"small={summary['small']} | large={summary['large']}")
         print("[QC] 3D (touch-middle): "
               f"total={summary['touch_mid']} | keep3D={summary['keep3d']} | "
-              f"failZ={summary['failZ']} | failVol={summary['failVol']}")
+              f"failZ={summary['failZ']} | failVol={summary['failVol']} | "
+              f"failDoublet={summary['failDoublet']}")
     return labels_keep3d, summary
 
 
@@ -368,6 +431,7 @@ def _save_debug_bundle(debug_dir: str,
                        ids_touch_mid: np.ndarray,
                        ids_fail_z: np.ndarray,
                        ids_fail_vol: np.ndarray,
+                       ids_fail_doublet: np.ndarray,
                        ids_keep3d: np.ndarray,
                        area_mid: np.ndarray,
                        vox_dict: Dict[int, int],
@@ -418,6 +482,7 @@ def _save_debug_bundle(debug_dir: str,
     _paint_ids_3d(ids_keep3d, 1)
     _paint_ids_3d(ids_fail_z, 2)
     _paint_ids_3d(ids_fail_vol, 3)
+    _paint_ids_3d(ids_fail_doublet, 3)
     CAT[np.isin(labels_mid, ids_small)] = 4
     CAT[np.isin(labels_mid, ids_large)] = 5
 
@@ -437,7 +502,7 @@ def _save_debug_bundle(debug_dir: str,
     handles = [
         mpatches.Patch(color=cmap.colors[1], label="kept"),
         mpatches.Patch(color=cmap.colors[2], label="fail Z"),
-        mpatches.Patch(color=cmap.colors[3], label="fail vol"),
+        mpatches.Patch(color=cmap.colors[3], label="fail vol/doublet"),
         mpatches.Patch(color=cmap.colors[4], label="2D small"),
         mpatches.Patch(color=cmap.colors[5], label="2D large"),
     ]
@@ -458,6 +523,7 @@ def _save_debug_bundle(debug_dir: str,
         "keep3d": int(np.size(ids_keep3d)),              # alias
         "failZ": int(np.size(ids_fail_z)),
         "failVol": int(np.size(ids_fail_vol)),
+        "failDoublet": int(np.size(ids_fail_doublet)),
         "area_min_px2": gates.area_bounds_px2()[0],
         "area_max_px2": gates.area_bounds_px2()[1],
         "z_min": gates.z_min,
@@ -485,14 +551,19 @@ def extract_cell_3d_substacks_with_markers(
     per_channel_ring: Optional[Dict[str, bool]] = None,      # ignored (no donut)
     normalize_channels: bool = False,
     norm_percentiles: Tuple[float, float] = (1.0, 99.9),
-    # NEW: CD3 post-processing controls (wired from pipeline)
+    # CD3 post-processing controls
     cd3_intensity_threshold: float = 1600.0,   # mean < thr -> blank
     nuclear_fill_dilate_px: int = 3,           # union Otsu with (dilated) DAPI mask
 ) -> List[dict]:
     """
     Builds a dict per cell containing 3D crops for nuclear + markers, with masks.
-    For surface markers, the default is **solid expansion** (raw × expanded mask).
-    Set per_channel_ring[name]=True only if you want a donut (expanded \ nuclear).
+
+    Key behaviour:
+      • Per-cell DAPI z-profile (area × mean intensity) is used to keep only the
+        main nuclear band along Z.
+      • Slices outside that band are zeroed for DAPI and ALL markers
+        (no DAPI → no signal in any channel).
+      • Surface markers use solid expansion (raw × expanded mask).
     """
     assert raw_multichannel.ndim == 4, "raw_multichannel must be (Z, C, Y, X)"
     Z, C, Y, X = raw_multichannel.shape
@@ -502,41 +573,101 @@ def extract_cell_3d_substacks_with_markers(
     cells: List[dict] = []
     labels = [int(l) for l in np.unique(unified_stack) if l > 0]
 
+    nuc_idx = int(channel_mapping["nuclear"])
+    nuc_vol_full = raw_multichannel[:, nuc_idx]  # (Z, Y, X)
+
     def maybe_norm(vol: np.ndarray) -> np.ndarray:
         if not normalize_channels:
             return vol.astype(np.float32)
-        lo, hi = np.percentile(vol, norm_percentiles[0]), np.percentile(vol, norm_percentiles[1])
+        lo, hi = np.percentile(vol, norm_percentiles[0]), np.percentile(
+            vol, norm_percentiles[1]
+        )
         vol = np.clip(vol, lo, hi)
         return ((vol - lo) / (hi - lo + 1e-8)).astype(np.float32)
 
     for lab in labels:
-        nuc_mask = (unified_stack == lab)  # (Z,Y,X) bool
+        # --- base nuclear mask for this label ---
+        nuc_mask = unified_stack == lab  # (Z, Y, X) bool
+        if not nuc_mask.any():
+            continue
+
+        # --- per-cell DAPI z-profile: area × mean intensity ---
+        z_has = np.where(nuc_mask.any(axis=(1, 2)))[0]
+        if z_has.size == 0:
+            continue
+
+        area_z = np.array([nuc_mask[z].sum() for z in z_has], dtype=float)
+        mean_int_z = np.zeros_like(area_z, dtype=float)
+        for k, z in enumerate(z_has):
+            if area_z[k] > 0:
+                vals = nuc_vol_full[z][nuc_mask[z]]
+                mean_int_z[k] = float(vals.mean()) if vals.size else 0.0
+
+        score_z = area_z * mean_int_z
+        if not np.any(score_z > 0):
+            # nothing reliable for this cell
+            continue
+
+        score_max = float(score_z.max())
+        area_max = float(area_z.max())
+
+        # relative thresholds (no hard-coded "30")
+        frac_score = 0.25
+        frac_area = 0.30
+
+        valid_z = np.zeros(Z, dtype=bool)
+        for k, z in enumerate(z_has):
+            if (score_z[k] >= frac_score * score_max) and (
+                area_z[k] >= frac_area * area_max
+            ):
+                valid_z[z] = True
+
+        if not valid_z.any():
+            # very weird cell, skip
+            continue
+
+        # apply Z-band: slices outside band are treated as empty for THIS cell
+        nuc_mask &= valid_z[:, None, None]
 
         # Build per-marker masks and union bbox
         union_mask = nuc_mask.copy()
         marker_masks: Dict[str, np.ndarray] = {}
 
         for name, ch in channel_mapping.items():
-            if name == 'nuclear':
+            if name == "nuclear":
                 continue
             dist = int(per_channel_expansion.get(name, expansion_radius))
             ring = bool(per_channel_ring.get(name, False))
 
-            # Solid expansion (default) using label topology; donut only if ring=True
+            # Solid expansion (default) using label topology; donut would be only if ring=True
             if dist > 0:
-                expanded = expand_labels(unified_stack.astype(np.int32), distance=dist) == lab
+                expanded = expand_labels(
+                    unified_stack.astype(np.int32), distance=dist
+                ) == lab
             else:
-                expanded = (unified_stack == lab)
+                expanded = unified_stack == lab
+
             m_mask = expanded
+
             if per_channel_ring and any(per_channel_ring.values()):
                 import warnings
-                warnings.warn("per_channel_ring is ignored; donut masks are disabled (filled masks only).",
-                            RuntimeWarning)
+
+                warnings.warn(
+                    "per_channel_ring is ignored; donut masks are disabled (filled masks only).",
+                    RuntimeWarning,
+                )
 
             marker_masks[name] = m_mask
             union_mask = np.logical_or(union_mask, m_mask)
 
-        # bbox for all channels
+        # enforce "no DAPI → no marker signal" at the z-slice level
+        invalid_z = ~valid_z
+        if invalid_z.any():
+            union_mask[invalid_z, :, :] = False
+            for name in marker_masks.keys():
+                marker_masks[name][invalid_z, :, :] = False
+
+        # bbox for all channels (after z-band + no-DAPI cleanup)
         idx = np.argwhere(union_mask)
         if idx.size == 0:
             continue
@@ -545,33 +676,36 @@ def extract_cell_3d_substacks_with_markers(
 
         # Assemble outputs
         cell = {
-            'cell_id': lab,
-            'bbox': (int(z0), int(z1), int(y0), int(y1), int(x0), int(x1)),  # (z0,z1,y0,y1,x0,x1)
-            'nuclear_3d': None,
-            'nuclear_mask_3d': None,
-            'markers': {},
-            'marker_masks_3d': {}
+            "cell_id": lab,
+            "bbox": (int(z0), int(z1), int(y0), int(y1), int(x0), int(x1)),
+            "nuclear_3d": None,
+            "nuclear_mask_3d": None,
+            "markers": {},
+            "marker_masks_3d": {},
         }
 
-        nuc_idx = int(channel_mapping['nuclear'])
-        nuc_vol = raw_multichannel[:, nuc_idx]  # (Z, Y, X)
-        cell['nuclear_mask_3d'] = nuc_mask[z0:z1, y0:y1, x0:x1].astype(np.uint8)
-        cell['nuclear_3d'] = maybe_norm(nuc_vol[z0:z1, y0:y1, x0:x1] * cell['nuclear_mask_3d'])
+        cell["nuclear_mask_3d"] = nuc_mask[z0:z1, y0:y1, x0:x1].astype(np.uint8)
+        cell["nuclear_3d"] = maybe_norm(
+            nuc_vol_full[z0:z1, y0:y1, x0:x1] * cell["nuclear_mask_3d"]
+        )
 
+        # per-marker volumes, respecting cleaned masks
         for name, ch in channel_mapping.items():
-            if name == 'nuclear':
+            if name == "nuclear":
                 continue
 
             name_l = str(name).lower()
             vol = raw_multichannel[:, int(ch)]
-            crop = vol[z0:z1, y0:y1, x0:x1].astype(np.float32)             # (Zc, Yc, Xc)
-            vic_mask = marker_masks[name][z0:z1, y0:y1, x0:x1].astype(bool)  # expanded vicinity
+            crop = vol[z0:z1, y0:y1, x0:x1].astype(np.float32)  # (Zc, Yc, Xc)
+            vic_mask = marker_masks[name][z0:z1, y0:y1, x0:x1].astype(
+                bool
+            )  # expanded vicinity (already z-masked)
 
-            if name_l == 'cd3':
-                # --- CD3: hard mean-gate per plane + Otsu + DAPI-fill, constrained by vicinity ---
+            if name_l == "cd3":
+                # CD3: mean gate per plane + Otsu + DAPI-fill, constrained by vicinity
                 Zc = crop.shape[0]
                 out = np.zeros_like(crop, dtype=np.float32)
-                nuc_local = cell['nuclear_mask_3d'].astype(bool)            # (Zc, Yc, Xc) within bbox
+                nuc_local = cell["nuclear_mask_3d"].astype(bool)  # (Zc, Yc, Xc)
 
                 # optional 2D dilation of nuclear mask
                 if nuclear_fill_dilate_px > 0:
@@ -586,35 +720,32 @@ def extract_cell_3d_substacks_with_markers(
                         # below background threshold → blank slice
                         continue
 
-                    # binary Otsu on raw plane
                     thr = threshold_otsu(plane)
                     otsu_fg = plane > thr
 
-                    # dilated DAPI fill (to soften inner hole)
                     if se is not None:
                         nuc_fill = binary_dilation(nuc_local[zz], footprint=se)
                     else:
                         nuc_fill = nuc_local[zz]
 
-                    # final mask: (Otsu OR nuc_fill) constrained by vicinity expansion (no donut)
                     final_mask = (otsu_fg | nuc_fill) & vic_mask[zz]
-
                     out[zz] = plane * final_mask.astype(np.float32)
 
-                cell['markers'][name] = maybe_norm(out)
-                cell['marker_masks_3d'][name] = (out > 0).astype(np.uint8)  # effective mask of what was kept
+                cell["markers"][name] = maybe_norm(out)
+                cell["marker_masks_3d"][name] = (out > 0).astype(
+                    np.uint8
+                )
 
             else:
                 # default for non-CD3 markers: raw × expanded solid mask
-                m = (crop * vic_mask.astype(np.float32))
-                cell['markers'][name] = maybe_norm(m)
-                cell['marker_masks_3d'][name] = vic_mask.astype(np.uint8)
+                m = crop * vic_mask.astype(np.float32)
+                cell["markers"][name] = maybe_norm(m)
+                cell["marker_masks_3d"][name] = vic_mask.astype(np.uint8)
 
-
-                cells.append(cell)
+        # IMPORTANT: append once per cell (fixes previous bug)
+        cells.append(cell)
 
     return cells
-
 
 def extract_cell_features_with_markers(
     unified_stack: np.ndarray,              # (Z,Y,X) kept-only, reindexed 1..N

@@ -11,6 +11,7 @@ Workflow
 3) Middle-slice 2D area gate + 3D gates on labels that touch the middle slice:
    - Z occupancy (min, optional max)
    - Voxel volume (min, optional max)
+   - automatic removal of too-close doublets (nuclei nearly overlapping in 3D)
 4) Save ONLY QC-passed cells:
    - kept-only label stack
    - per-cell 3D crops (nuclear + markers) with channel-aware masks
@@ -86,7 +87,7 @@ def _detect_epigenetic_marker_from_seg(seg_root: str) -> str | None:
     return "H3K27Ac" if k27 >= k9 else "H3K9me3"
 
 
-def _run_chromark_features(seg_root: str, qc_passed_count: int) -> None:
+def _run_chromark_features(seg_root: str, qc_passed_count: int, channel_mapping: Dict[str, int]) -> None:
     """
     Run Chromark-style feature extraction for this segmentation folder.
     Skips automatically if no QC-passed cells.
@@ -104,10 +105,22 @@ def _run_chromark_features(seg_root: str, qc_passed_count: int) -> None:
         return
 
     epi = _detect_epigenetic_marker_from_seg(seg_root)
-    # You can list multiple surface markers; extractor will keep only those present per cell
-    surface_markers = ("CD3",) if epi is None else ("CD3", epi)
+
+    # Surface markers MUST come from channel_mapping (exclude nuclear + known epi channels)
+    _epi_names = {"h3k9me3", "h3k27ac"}
+    surface_markers = tuple(
+        k for k in channel_mapping.keys()
+        if k.lower() not in ("nuclear", "dapi", "dna")
+        and k.lower() not in _epi_names
+    )
+
+    # Safety: if mapping is weird, at least don’t silently fall back to CD3-only
+    if len(surface_markers) == 0:
+        surface_markers = ("CD3",)  # last resort (should not happen if mapping is correct)
+
+    print(f"[INFO] {seg_root}: surface markers for Chromark = {surface_markers}")
     if epi is None:
-        print(f"[WARN] {seg_root}: could not detect epigenetic marker; proceeding with markers={surface_markers}")
+        print(f"[WARN] {seg_root}: could not detect epigenetic marker; proceeding without epi features.")
     else:
         print(f"[INFO] {seg_root}: detected epigenetic marker → {epi}")
 
@@ -404,9 +417,13 @@ def process_single_file(
     seg_path = os.path.join(seg_root, "segmentation_final.tif")
     tifffile.imwrite(seg_path, kept_labels.astype(np.uint16))
     print(f"[INFO] Final kept-only segmentation => {seg_path}")
-    print(f"[INFO] Kept {qc_summary['keep3d']} cells "
-          f"(touch-middle total={qc_summary['total_touch_mid']}, "
-          f"failZ={qc_summary['failZ']}, failVol={qc_summary['failVol']})")
+    print(
+    f"[INFO] Kept {qc_summary['keep3d']} cells "
+    f"(touch-middle total={qc_summary['total_touch_mid']}, "
+    f"failZ={qc_summary['failZ']}, "
+    f"failVol={qc_summary['failVol']}, "
+    f"failDoublet={qc_summary.get('failDoublet', 0)})"
+)
 
     # ── Per-cell crops (3D) using channel-aware masks ─────────────
     print("[INFO] Building per-cell 3D crops (channel-aware masks)…")
@@ -457,4 +474,4 @@ def process_single_file(
 
     # --- Integrated Chromark feature extraction (skip if no QC-passed cells) ---
     qc_passed = int(qc_summary.get("keep3d", 0))
-    _run_chromark_features(seg_root=seg_root, qc_passed_count=qc_passed)
+    _run_chromark_features(seg_root=seg_root, qc_passed_count=qc_passed, channel_mapping=channel_mapping)

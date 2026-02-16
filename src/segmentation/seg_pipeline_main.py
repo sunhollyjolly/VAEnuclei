@@ -48,14 +48,13 @@ from tifffile import TiffFileError
 from stardist.models import StarDist2D
 
 # Segmentation/QC utilities
-from .segmentation import (
+from src.segmentation.segmentation import (
     middle_qc_and_3d_gates,
     extract_cell_3d_substacks_with_markers,
     extract_cell_features_with_markers,
     save_cell_outputs_split,
     QCGates,
 )
-
 
 # =============================================================================
 # Feature-extraction integration helpers

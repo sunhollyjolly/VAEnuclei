@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 from scipy import ndimage as ndi
 from scipy.interpolate import interp1d
-from scipy.stats.mstats import kurtosis, skew
+from scipy.stats.mstats import kurtosis
+from scipy.stats import skew
 import tifffile as tiff
 
 from skimage import morphology
@@ -515,6 +516,50 @@ def _load_first_available(raw_cell_dir: str, cell_id: int, names: List[str]) -> 
             return stk, nm
     return None, None
 
+def _area_features_above_thr(
+    img: np.ndarray,
+    mask: np.ndarray,
+    prefix: str,
+    k_mad: float = 3.0,
+) -> Dict[str, float]:
+    """
+    Robust 'high-signal' area/volume features inside mask.
+
+    Threshold = median(masked) + k_mad * MAD(masked)
+    Returns fraction/count + threshold stats.
+    Works for 2D or 3D arrays.
+    """
+    m = mask.astype(bool)
+    if img.shape != m.shape:
+        raise ValueError(f"shape mismatch img{img.shape} vs mask{m.shape}")
+
+    vals = img[m].astype(np.float32, copy=False)
+    if vals.size == 0 or not np.any(np.isfinite(vals)):
+        return {
+            f"{prefix}__thr_med_kmad": np.nan,
+            f"{prefix}__hi_frac": np.nan,
+            f"{prefix}__hi_count": np.nan,
+            f"{prefix}__hi_mean": np.nan,
+            f"{prefix}__mask_count": float(np.sum(m)),
+        }
+
+    vals = vals[np.isfinite(vals)]
+    med = float(np.median(vals))
+    mad = float(np.median(np.abs(vals - med))) + 1e-9
+    thr = med + float(k_mad) * mad
+
+    hi = vals > thr
+    hi_count = int(np.sum(hi))
+    hi_frac = float(hi_count / max(1, vals.size))
+    hi_mean = float(np.mean(vals[hi])) if hi_count > 0 else np.nan
+
+    return {
+        f"{prefix}__thr_med_kmad": float(thr),
+        f"{prefix}__hi_frac": hi_frac,
+        f"{prefix}__hi_count": float(hi_count),
+        f"{prefix}__hi_mean": hi_mean,
+        f"{prefix}__mask_count": float(vals.size),
+    }
 
 def _extract_nmco_features_2d(raw2d: np.ndarray, lab2d: np.ndarray, prefix: str) -> Dict[str, float]:
     """
@@ -628,11 +673,32 @@ def extract_features_for_cell(
         lab2d[lab2d > 0] = 1
         f_nmco = _extract_nmco_features_2d(raw2d, lab2d, prefix=params.nmco_prefix)
 
-    # Epigenetic (optional)
+    # Epigenetic (optional): intensities + AREA/VOLUME FRACTIONS inside nucleus
     f_epi_3d, f_epi_2d = {}, {}
+    f_epi_area_3d, f_epi_area_2d = {}, {}
+
     if h3 is not None and epi_tag is not None:
+        # intensity summaries (keep)
         f_epi_3d = describe_image_intensities(h3, f"{epi_tag}_3d", mask_z)
         f_epi_2d = describe_image_intensities(h3.max(axis=0), f"{epi_tag}_2d", mask2d_max)
+
+        # robust high-signal fractions (new)
+        # 3D volume fraction within nucleus
+        f_epi_area_3d = _area_features_above_thr(
+            img=h3,
+            mask=mask_z,
+            prefix=f"{epi_tag}_3d_area",
+            k_mad=3.0,
+        )
+
+        # 2D area fraction within max-projection nucleus
+        h3_2d = h3.max(axis=0)
+        f_epi_area_2d = _area_features_above_thr(
+            img=h3_2d,
+            mask=mask2d_max,
+            prefix=f"{epi_tag}_2d_area",
+            k_mad=3.0,
+        )
 
     # Surface markers: load ONCE, enforce min Z, and align Z to avoid crashes
     surface_series: Dict[str, Dict[str, np.ndarray]] = {}
@@ -715,6 +781,8 @@ def extract_features_for_cell(
     row = {"label": int(cell_id)}
     row.update(m3d)
     row.update(f_dna_3d)
+    row.update(f_epi_area_2d)
+    row.update(f_epi_area_3d)
     row.update(f_nmco)
     row.update(f_epi_2d)
     row.update(f_epi_3d)

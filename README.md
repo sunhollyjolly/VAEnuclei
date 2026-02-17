@@ -11,7 +11,7 @@ This pipeline provides a **3D nuclear segmentation** workflow using **StarDist**
 
 ## 1. Installation & Requirements
 
-- **Python 3.7+**  
+- **Python 3.10+**  
 - [StarDist 2D](https://github.com/stardist/stardist)  
 - [NumPy](https://numpy.org/), [tifffile](https://pypi.org/project/tifffile/), [scikit-image](https://scikit-image.org/)  
 - [Matplotlib](https://matplotlib.org/) for optional visualization scripts.

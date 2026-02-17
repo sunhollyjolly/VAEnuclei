@@ -47,9 +47,9 @@ import tifffile
 from tifffile import TiffFileError
 from stardist.models import StarDist2D
 
-# Segmentation/QC utilities
 from src.segmentation.segmentation import (
     middle_qc_and_3d_gates,
+    trim_labels_to_best_zrun,                
     extract_cell_3d_substacks_with_markers,
     extract_cell_features_with_markers,
     save_cell_outputs_split,
@@ -100,7 +100,7 @@ def _run_chromark_features(seg_root: str, qc_passed_count: int, channel_mapping:
             run_chromark_extraction, ChromarkParams
         )
     except Exception as e:
-        print(f"[WARN] Feature extractor not available: {e}")
+        print(f"[WARN] Chromark import failed (skip FE) at {seg_root}: {e}")
         return
 
     epi = _detect_epigenetic_marker_from_seg(seg_root)
@@ -113,9 +113,8 @@ def _run_chromark_features(seg_root: str, qc_passed_count: int, channel_mapping:
         and k.lower() not in _epi_names
     )
 
-    # Safety: if mapping is weird, at least don’t silently fall back to CD3-only
     if len(surface_markers) == 0:
-        surface_markers = ("CD3",)  # last resort (should not happen if mapping is correct)
+        surface_markers = ("CD3",)  # last resort
 
     print(f"[INFO] {seg_root}: surface markers for Chromark = {surface_markers}")
     if epi is None:
@@ -123,7 +122,6 @@ def _run_chromark_features(seg_root: str, qc_passed_count: int, channel_mapping:
     else:
         print(f"[INFO] {seg_root}: detected epigenetic marker → {epi}")
 
-    # Use ONLY fields supported by your ChromarkParams
     FE_PARAMS = ChromarkParams(
         surface_markers=surface_markers,
         ring_px_2d=4,
@@ -148,15 +146,10 @@ def _run_chromark_features(seg_root: str, qc_passed_count: int, channel_mapping:
         feats_df, labels_df = run_chromark_extraction(
             seg_dir=seg_root,
             params=FE_PARAMS,
-            drop_qc_failed=True,   # keep only QC-passed rows
+            drop_qc_failed=True,
         )
         print(f"[OK  ] {Path(seg_root)/'nuclear_features.csv'}  rows={len(feats_df)}")
         print(f"[OK  ] {Path(seg_root)/'marker_labels.csv'}    rows={len(labels_df)}")
-        meta_p = Path(seg_root) / "marker_labels.meta.json"
-        if meta_p.exists():
-            import json
-            with open(meta_p) as f:
-                print("       thresholds:", json.load(f))
     except Exception as e:
         print(f"[WARN] Chromark feature extraction failed for {seg_root}: {e}")
 
@@ -172,7 +165,7 @@ def replicate_folder_structure(input_root: str, file_path: str, output_root: str
     return os.path.join(output_root, base_noext)
 
 
-def _load_image_4d(path: str) -> np.ndarray:
+def _load_image_4d(path: str, expected_C: int) -> np.ndarray:
     """
     Load TIFF/ND2 and return array shaped (Z, C, Y, X).
     Drops non-image axes (T/S/R/V/P) by taking the first plane.
@@ -186,10 +179,12 @@ def _load_image_4d(path: str) -> np.ndarray:
         # Coerce to (Z,C,Y,X)
         if arr.ndim == 2:                       # (Y, X)
             arr = arr[np.newaxis, np.newaxis, ...]
-        elif arr.ndim == 3:                     # (Z,Y,X) or (C,Y,X)
-            if arr.shape[0] <= 8:               # assume (C,Y,X)
+        elif arr.ndim == 3:  # (Z,Y,X) or (C,Y,X)
+            if expected_C is not None and arr.shape[0] == expected_C:
+                # (C,Y,X)
                 arr = arr[np.newaxis, ...]      # (1,C,Y,X)
             else:
+                # (Z,Y,X)
                 arr = np.expand_dims(arr, axis=1)  # (Z,1,Y,X)
         elif arr.ndim == 4:
             if arr.shape[-1] <= 8:              # (Z,Y,X,C)
@@ -217,15 +212,8 @@ def _load_image_4d(path: str) -> np.ndarray:
             raise TiffFileError(f"ND2 support not available ({e}). Install `nd2<0.11`.") from e
 
         with ND2File(path) as nd:
-            try:
-                xr = nd.to_xarray()
-                data = xr.data
-                if hasattr(data, "compute"):
-                    data = data.compute()
-                dims = tuple(xr.dims)  # e.g., ('T','Z','Y','X','C')
-            except Exception:
-                data = nd.to_dask().compute()
-                dims = tuple(nd.sizes)
+            data = nd.asarray()  
+            dims = tuple(d.upper() for d in nd.sizes.keys())
 
         # Drop non-image axes
         for ax in ("T", "S", "R", "V", "P"):
@@ -276,7 +264,7 @@ def run_segmentation_pipeline(
     gates: Optional[QCGates] = None,             # user-provided QC gates
     normalize_channels: bool = False,
     save_stacked_channels: bool = False,
-    save_only_nuclear_slices: bool = False,      # keep slices even if only expanded masks exist
+    save_only_nuclear_slices: bool = True,      # keep slices even if only expanded masks exist
     # Per-channel mask control (3D crops): override expansion by channel
     per_channel_expansion: Optional[Dict[str, int]] = None,   # e.g. {'CD3': 12}
     per_channel_ring: Optional[Dict[str, bool]] = None,       # ignored (no donut)
@@ -384,7 +372,7 @@ def process_single_file(
     # ── Load ───────────────────────────────────────────────────────
     print(f"[INFO] Loading: {input_file}")
     try:
-        raw_data = _load_image_4d(input_file)  # (Z, C, Y, X)
+        raw_data = _load_image_4d(input_file, expected_C=len(channel_mapping))
     except TiffFileError as exc:
         print(f"[ERROR] Skipping file: {input_file}\n{exc}")
         return
@@ -409,12 +397,31 @@ def process_single_file(
         debug=debug,
         blocksize=blocksize,
     )
+    # ── Enforce per-cell best contiguous Z-run on the LABEL STACK itself ──
+    if int(qc_summary.get("keep3d", 0)) > 0:
+        kept_labels, ztrim_dbg = trim_labels_to_best_zrun(
+            unified_stack=kept_labels,            # (Z,Y,X) kept-only labels
+            raw_multichannel=raw_data,            # (Z,C,Y,X)
+            channel_mapping=channel_mapping,      # must include "nuclear"
+            return_debug=True,
+        )
+    else:
+        ztrim_dbg = {"dropped_labels": []}
+
+    # Optional: log how many labels survive after Z-run trimming
+    qc_summary["keep3d_pre_ztrim"] = int(qc_summary.get("keep3d", 0))
+    qc_summary["keep3d"] = int(np.unique(kept_labels)[np.unique(kept_labels) > 0].size)
+
+    if debug:
+        dropped = len(ztrim_dbg.get("dropped_labels", []))
+        print(f"[QC] Z-run trim: dropped={dropped} | keep3D(after)={qc_summary['keep3d']}")
+
     if per_channel_ring and any(per_channel_ring.values()):
         print("[INFO] Donut rings are disabled here; using filled expanded masks for all markers.")
 
     # Save final kept-only label stack
     seg_path = os.path.join(seg_root, "segmentation_final.tif")
-    tifffile.imwrite(seg_path, kept_labels.astype(np.uint16))
+    tifffile.imwrite(seg_path, kept_labels.astype(np.uint32))
     print(f"[INFO] Final kept-only segmentation => {seg_path}")
     print(
     f"[INFO] Kept {qc_summary['keep3d']} cells "
@@ -430,6 +437,7 @@ def process_single_file(
         unified_stack=kept_labels,                   # kept only (reindexed)
         raw_multichannel=raw_data,                   # (Z,C,Y,X)
         channel_mapping=channel_mapping,
+        assume_labels_already_ztrimmed=False,
         expansion_radius=int(expansion_radius) if expansion_radius is not None else 0,
         per_channel_expansion=per_channel_expansion, # e.g. {'CD3': 12}
         per_channel_ring=per_channel_ring,           # ignored (no donut in saver)
@@ -457,6 +465,7 @@ def process_single_file(
         unified_stack=kept_labels,             # (Z,Y,X) kept-only (reindexed)
         raw_multichannel=raw_data,             # (Z,C,Y,X)
         channel_mapping=channel_mapping,
+        per_channel_expansion=per_channel_expansion,
         expansion_radius=int(expansion_radius) if expansion_radius is not None else 0,
         do_max_projection=True,
         output_size=output_size,

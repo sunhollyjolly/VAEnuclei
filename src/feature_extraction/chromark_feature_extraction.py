@@ -34,7 +34,7 @@ except Exception:
 # Global internal constants (not user-configurable by request)
 # ============================================================
 # This is the only posterior cut used for the GMM thresholding.
-_POSTERIOR_CUT_GLOBAL = 0.95
+_POSTERIOR_CUT_GLOBAL = 0.90
 
 
 # =========================
@@ -125,8 +125,14 @@ def get_selem_z_xy_resolution(k: int = 5):
 
 
 def describe_image_intensities(image: np.ndarray, description: str, mask: np.ndarray):
-    masked = np.ma.array(image, mask=~mask.astype(bool))
-    volume = int(np.sum(mask))
+    """
+    Robust intensity summary inside mask.
+    - Works for 2D or 3D.
+    - Handles empty mask.
+    - Computes kurtosis/skew on finite unmasked values only.
+    """
+    m = mask.astype(bool)
+    volume = int(np.sum(m))
     if volume == 0:
         return {
             f"rel_{description}_int": np.nan,
@@ -140,55 +146,115 @@ def describe_image_intensities(image: np.ndarray, description: str, mask: np.nda
             f"kurtosis_{description}_int": np.nan,
             f"skewness_{description}_int": np.nan,
         }
-    filled = masked.astype(float).filled(np.nan)
-    features = {
-        f"rel_{description}_int": float(masked.sum() / volume),
-        f"min_{description}_int": float(np.nanmin(filled)),
-        f"max_{description}_int": float(np.nanmax(filled)),
-        f"mean_{description}_int": float(np.nanmean(filled)),
-        f"std_{description}_int": float(np.nanstd(filled)),
-        f"q25_{description}_int": float(np.nanpercentile(filled, 25)),
-        f"q75_{description}_int": float(np.nanpercentile(filled, 75)),
-        f"median_{description}_int": float(np.nanmedian(filled)),
-        f"kurtosis_{description}_int": float(kurtosis(masked.ravel())),
-        f"skewness_{description}_int": float(skew(masked.ravel())),
+
+    vals = image[m].astype(np.float64, copy=False)
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return {
+            f"rel_{description}_int": np.nan,
+            f"min_{description}_int": np.nan,
+            f"max_{description}_int": np.nan,
+            f"mean_{description}_int": np.nan,
+            f"std_{description}_int": np.nan,
+            f"q25_{description}_int": np.nan,
+            f"q75_{description}_int": np.nan,
+            f"median_{description}_int": np.nan,
+            f"kurtosis_{description}_int": np.nan,
+            f"skewness_{description}_int": np.nan,
+        }
+
+    # "rel_*_int" in your original code is effectively mean intensity in mask
+    # because masked.sum()/volume == mean over masked region (if no NaNs).
+    rel_mean = float(np.mean(vals))
+
+    # kurtosis import is from scipy.stats.mstats (masked-safe), but we pass plain array anyway.
+    try:
+        k = float(kurtosis(vals))
+    except Exception:
+        k = np.nan
+    try:
+        s = float(skew(vals))
+    except Exception:
+        s = np.nan
+
+    return {
+        f"rel_{description}_int": rel_mean,
+        f"min_{description}_int": float(np.min(vals)),
+        f"max_{description}_int": float(np.max(vals)),
+        f"mean_{description}_int": float(np.mean(vals)),
+        f"std_{description}_int": float(np.std(vals)),
+        f"q25_{description}_int": float(np.percentile(vals, 25)),
+        f"q75_{description}_int": float(np.percentile(vals, 75)),
+        f"median_{description}_int": float(np.median(vals)),
+        f"kurtosis_{description}_int": k,
+        f"skewness_{description}_int": s,
     }
-    return features
 
 
-def get_radial_profile_masks(mask, selem=None):
-    masks = [mask]
+def get_radial_profile_masks(mask, selem=None, max_steps: Optional[int] = None):
+    """
+    Build successive erosions until empty (or max_steps).
+    Works for 2D or 3D masks.
+    """
+    m = np.array(mask, dtype=bool)
     if selem is None:
         selem = get_selem_z_xy_resolution(k=5)
-    for _ in range(len(mask)):
-        masks.append(ndi.binary_erosion(masks[-1], selem))
+
+    if max_steps is None:
+        # conservative bound: smaller spatial extent
+        if m.ndim == 2:
+            max_steps = int(min(m.shape))
+        else:
+            max_steps = int(min(m.shape[-2], m.shape[-1]))
+
+    masks = [m]
+    cur = m
+    for _ in range(int(max_steps)):
+        nxt = ndi.binary_erosion(cur, structure=selem)
+        masks.append(nxt)
+        if not np.any(nxt):
+            break
+        cur = nxt
     return masks
 
 
 def get_radial_distribution(image, object_mask, bins=10, selem=None):
-    rp = regionprops(np.uint8(object_mask), image)[0]
-    sliced_mask = rp.image
-    sliced_image = rp.intensity_image
+    """
+    Radial distribution profile (RDP) for one object mask.
+    Returns length=bins array.
+    Safe when mask is empty.
+    """
+    om = np.array(object_mask, dtype=bool)
+    if not np.any(om):
+        return np.zeros(int(bins), dtype=float)
+
+    props = regionprops(np.uint8(om), intensity_image=np.asarray(image))
+    if not props:
+        return np.zeros(int(bins), dtype=float)
+
+    rp = props[0]
+    sliced_mask = rp.image.astype(bool)
+    sliced_image = rp.intensity_image.astype(np.float32, copy=False)
+
     rp_masks = get_radial_profile_masks(sliced_mask, selem=selem)
-    rdp = []
-    for m in rp_masks:
-        rdp.append(np.sum(sliced_image * np.uint8(m)))
-    if 0 in rdp:
-        zpos = rdp.index(0) + 1
-    else:
-        zpos = len(rdp)
-    rdp = np.array(rdp[:zpos])
-    if len(rdp) == 0:
-        return np.zeros(bins, dtype=float)
-    total = rdp[0]
-    if total == 0:
-        total = 1.0
+    rdp = [float(np.sum(sliced_image * m.astype(np.uint8))) for m in rp_masks]
+
+    # find first zero => mask vanished; clip
+    zpos = (rdp.index(0.0) + 1) if (0.0 in rdp) else len(rdp)
+    rdp = np.array(rdp[:zpos], dtype=float)
+
+    if rdp.size == 0:
+        return np.zeros(int(bins), dtype=float)
+
+    total = float(rdp[0]) if rdp[0] != 0 else 1.0
     rdp = rdp / total
     rdp = rdp[::-1]
-    radii = np.linspace(0, bins, num=len(rdp))
-    radii_new = np.linspace(0, bins, num=bins)
+
+    radii = np.linspace(0, float(bins), num=rdp.size)
+    radii_new = np.linspace(0, float(bins), num=int(bins))
     spl = interp1d(radii, rdp, kind="linear", fill_value="extrapolate")
-    return spl(radii_new)
+    return spl(radii_new).astype(float)
+
 
 
 def get_chromatin_features_3d(
@@ -199,13 +265,30 @@ def get_chromatin_features_3d(
     selem=None,
     compute_rdp: bool = True,
 ):
-    masked = np.ma.array(dapi_image, mask=~np.array(nucleus_mask, dtype=bool))
-    hc_thr = masked.mean() + k * masked.std()
+    nm = np.array(nucleus_mask, dtype=bool)
+    if not np.any(nm):
+        # consistent keys, but NaNs
+        features = {
+            "rel_hc_volume": np.nan,
+            "rel_ec_volume": np.nan,
+            "hc_ec_ratio_3d": np.nan,
+            "nuclear_mean_int": np.nan,
+            "nuclear_std_int": np.nan,
+        }
+        if compute_rdp:
+            for i in range(int(bins)):
+                features[f"rdp_{i}"] = np.nan
+        return features
+
+    masked = np.ma.array(dapi_image, mask=~nm)
+    hc_thr = float(masked.mean() + k * masked.std())
     hc_mask = masked > hc_thr
     ec_mask = masked <= hc_thr
+
     hc_vol = int(hc_mask.astype(np.int8).sum())
     ec_vol = int(ec_mask.sum())
     total = hc_vol + ec_vol if (hc_vol + ec_vol) > 0 else 1
+
     features = {
         "rel_hc_volume": hc_vol / total,
         "rel_ec_volume": ec_vol / total,
@@ -214,10 +297,11 @@ def get_chromatin_features_3d(
         "nuclear_std_int": float(masked.std()),
     }
     if compute_rdp:
-        rdps = get_radial_distribution(dapi_image, nucleus_mask, bins=bins, selem=selem)
+        rdps = get_radial_distribution(dapi_image, nm, bins=bins, selem=selem)
         for i, v in enumerate(rdps):
             features[f"rdp_{i}"] = float(v)
     return features
+
 
 
 def compute_all_morphological_chromatin_features_3d(
@@ -472,7 +556,7 @@ def _assemble_label_stack_from_masks(masks_cell_dir: str) -> np.ndarray:
     files = [
         os.path.join(masks_cell_dir, f)
         for f in os.listdir(masks_cell_dir)
-        if f.endswith(".tif")
+        if f.endswith(".tif") and ("nuclear_mask" in f.lower() or "mask" in f.lower())
     ]
     if not files:
         raise RuntimeError(f"No mask TIFFs found in {masks_cell_dir}")
@@ -634,9 +718,13 @@ def extract_features_for_cell(
     if dapi is None:
         raise RuntimeError(f"Missing nuclear/DAPI stack for cell {cell_id}")
 
-    # Optional epi marker (features only)
-    h3, epi_name = _load_first_available(raw_cell_dir, cell_id, ["H3K9me3", "H3K27Ac"])
-    epi_tag = epi_name.lower() if epi_name is not None else None
+    # Optional epi markers (features only) — load BOTH if present
+    epi_stacks: Dict[str, np.ndarray] = {}
+    for epi in ("H3K27Ac", "H3K9me3"):
+        stk = _load_channel_stack(raw_cell_dir, cell_id, epi)
+        if stk is not None:
+            epi_stacks[epi.lower()] = stk  # keys: "h3k27ac", "h3k9me3"
+
 
     # sanitize mask
     mask_z = morphology.remove_small_objects(mask_z.astype(bool), min_size=params.min_size_vox)
@@ -674,31 +762,32 @@ def extract_features_for_cell(
         f_nmco = _extract_nmco_features_2d(raw2d, lab2d, prefix=params.nmco_prefix)
 
     # Epigenetic (optional): intensities + AREA/VOLUME FRACTIONS inside nucleus
-    f_epi_3d, f_epi_2d = {}, {}
-    f_epi_area_3d, f_epi_area_2d = {}, {}
+    f_epi_3d: Dict[str, float] = {}
+    f_epi_2d: Dict[str, float] = {}
+    f_epi_area_3d: Dict[str, float] = {}
+    f_epi_area_2d: Dict[str, float] = {}
 
-    if h3 is not None and epi_tag is not None:
+    # compute for BOTH epi markers if they exist
+    for epi_tag, h3 in epi_stacks.items():
         # intensity summaries (keep)
-        f_epi_3d = describe_image_intensities(h3, f"{epi_tag}_3d", mask_z)
-        f_epi_2d = describe_image_intensities(h3.max(axis=0), f"{epi_tag}_2d", mask2d_max)
+        f_epi_3d.update(describe_image_intensities(h3, f"{epi_tag}_3d", mask_z))
+        f_epi_2d.update(describe_image_intensities(h3.max(axis=0), f"{epi_tag}_2d", mask2d_max))
 
-        # robust high-signal fractions (new)
-        # 3D volume fraction within nucleus
-        f_epi_area_3d = _area_features_above_thr(
+        # robust high-signal fractions
+        f_epi_area_3d.update(_area_features_above_thr(
             img=h3,
             mask=mask_z,
             prefix=f"{epi_tag}_3d_area",
             k_mad=3.0,
-        )
+        ))
 
-        # 2D area fraction within max-projection nucleus
         h3_2d = h3.max(axis=0)
-        f_epi_area_2d = _area_features_above_thr(
+        f_epi_area_2d.update(_area_features_above_thr(
             img=h3_2d,
             mask=mask2d_max,
             prefix=f"{epi_tag}_2d_area",
             k_mad=3.0,
-        )
+        ))
 
     # Surface markers: load ONCE, enforce min Z, and align Z to avoid crashes
     surface_series: Dict[str, Dict[str, np.ndarray]] = {}

@@ -121,6 +121,87 @@ def _dapi_stats_for_label(unified_stack: np.ndarray,
     mean_val = float(vals.mean())
     frac_nz = float((vals > 0).mean())
     return mean_val, frac_nz
+# -----------------------------------------------------------------------------
+# Z-run trimming (DAPI-anchored) — makes QC consistent with best contiguous Z-band
+# -----------------------------------------------------------------------------
+ZRUN_MIN_NONZERO_PIX = 50
+ZRUN_NUC_MEAN_MIN = 2500.0
+
+def _mean_nonzero(arr: np.ndarray) -> float:
+    v = arr[arr > 0]
+    return 0.0 if v.size == 0 else float(v.mean())
+
+def _contiguous_runs(sorted_z: List[int]) -> List[List[int]]:
+    runs: List[List[int]] = []
+    cur: List[int] = []
+    for z in sorted_z:
+        if not cur or z == cur[-1] + 1:
+            cur.append(z)
+        else:
+            runs.append(cur)
+            cur = [z]
+    if cur:
+        runs.append(cur)
+    return runs
+
+def _choose_best_run(runs: List[List[int]], z2score: Dict[int, float]) -> List[int]:
+    best: List[int] = []
+    best_key = None
+    for r in runs:
+        s = sum(float(z2score.get(int(z), 0.0)) for z in r)
+        key = (s, len(r))  # primary: sum score, tie-break: length
+        if best_key is None or key > best_key:
+            best_key = key
+            best = r
+    return best
+
+def _best_zrun_mask_for_label(
+    nuc_mask3d: np.ndarray,      # (Z,Y,X) bool
+    dapi_vol: np.ndarray,        # (Z,Y,X) float
+    min_z_keep: int,
+    min_nonzero_pix: int,
+    nuc_mean_min: float,
+) -> np.ndarray:
+    """Return boolean Z mask (Z,) for the best contiguous run; empty if fail."""
+    Z = int(nuc_mask3d.shape[0])
+    z_has = np.where(nuc_mask3d.any(axis=(1, 2)))[0]
+    if z_has.size == 0:
+        return np.zeros(Z, dtype=bool)
+
+    z_scores: Dict[int, float] = {}
+    z_valid: List[int] = []
+
+    for z in z_has:
+        m = nuc_mask3d[int(z)]
+        vals = dapi_vol[int(z)][m]
+        if vals.size == 0:
+            continue
+
+        nz = int((vals > 0).sum())
+        mnz = _mean_nonzero(vals)
+
+        if nz < int(min_nonzero_pix):
+            continue
+        if mnz < float(nuc_mean_min):
+            continue
+
+        zi = int(z)
+        z_scores[zi] = float(mnz)
+        z_valid.append(zi)
+
+    if not z_valid:
+        return np.zeros(Z, dtype=bool)
+
+    z_valid = sorted(set(z_valid))
+    runs = _contiguous_runs(z_valid)
+    best_run = _choose_best_run(runs, z_scores)
+
+    if len(best_run) < int(min_z_keep):
+        return np.zeros(Z, dtype=bool)
+
+    out = np.zeros(Z, dtype=bool)
+    out[np.array(best_run, dtype=int)] = True
+    return out
 
 
 # -----------------------------------------------------------------------------
@@ -182,9 +263,13 @@ class QCParams:
     dt_allow_peaks: int = 999  # ← effectively disable SNOWMAN hard-fail
 
     # Z gates (this is your only hard gate by default)
-    min_required_z_slices: int = 5
+    min_required_z_slices: int = 4
     z_peak_within_middle: int = 1  # ±1 slices (score only)
     bimodal_rel: float = 0.30
+    # Z-run trimming (DAPI-anchored)
+    use_zrun_trim: bool = True
+    zrun_min_nonzero_pix: int = ZRUN_MIN_NONZERO_PIX
+    zrun_nuc_mean_min: float = ZRUN_NUC_MEAN_MIN
 
     # dataset-relative volume band (OFF by default)
     use_volume_percentiles: bool = False
@@ -210,7 +295,7 @@ class QCParams:
     # Convenience presets
     @staticmethod
     def relaxed() -> "QCParams":
-        """Match the Middle‑Z QC spirit: Z≥5 gate only; no size/dup/leakage/doublet veto."""
+        """Match the Middle‑Z QC spirit: Z≥4 gate only; no size/dup/leakage/doublet veto."""
         return QCParams()
 
     @staticmethod
@@ -298,11 +383,15 @@ def _pairwise_channel_corr(cropped_vol_CZYX: np.ndarray, mask3d: np.ndarray) -> 
     for i in range(C):
         for j in range(i + 1, C):
             a, b = vals[i], vals[j]
+            if float(np.std(a)) < 1e-6 or float(np.std(b)) < 1e-6:
+                continue
             if a.size < 10 or b.size < 10:
                 continue
             a = a - a.mean(); b = b - b.mean()
             na = float(np.linalg.norm(a)); nb = float(np.linalg.norm(b))
-            corr = 1.0 if (na == 0 or nb == 0) else float(np.dot(a, b) / (na * nb + 1e-8))
+            if na == 0 or nb == 0:
+                continue  # or corr = 0.0
+            corr = float(np.dot(a, b) / (na * nb + 1e-8))
             max_corr = max(max_corr, abs(corr))
     return max_corr
 
@@ -376,6 +465,16 @@ def run_strict_qc(
         hi = float(np.percentile(dapi_mip, 99.9))
         dapi_mip = (np.clip(dapi_mip, lo, hi) - lo) / (hi - lo + 1e-8)
         mip_labels2d, _ = stardist2d_model.predict_instances(dapi_mip)  # type: ignore
+        
+    mip_regs = None
+    mip_centroids = None
+    if mip_labels2d is not None:
+        mip_regs = regionprops(mip_labels2d.astype(np.int32))
+        # (label, cx, cy)
+        mip_centroids = np.array(
+            [(r.label, float(r.centroid[1]), float(r.centroid[0])) for r in mip_regs],
+            dtype=np.float32
+        )
 
     # dataset-wide volume band
     labels_all = [int(l) for l in np.unique(unified_stack) if l > 0]
@@ -389,10 +488,28 @@ def run_strict_qc(
     kept_ids: List[int] = []
 
     for cid in labels_all:
+        hard_fail: List[str] = []
+
         nuc_mask3d = (unified_stack == cid)        # (Z,Y,X)
+
+        # Optional: trim to best contiguous Z-run using DAPI (robust against stray slices)
+        if params.use_zrun_trim:
+            dapi_vol = raw_multichannel[:, nuc_idx, :, :].astype(np.float32)
+            z_keep = _best_zrun_mask_for_label(
+                nuc_mask3d=nuc_mask3d,
+                dapi_vol=dapi_vol,
+                min_z_keep=int(params.min_required_z_slices),
+                min_nonzero_pix=int(params.zrun_min_nonzero_pix),
+                nuc_mean_min=float(params.zrun_nuc_mean_min),
+            )
+            if not z_keep.any():
+                hard_fail.append('ZRUN')
+                nuc_mask3d = np.zeros_like(nuc_mask3d, dtype=bool)
+            else:
+                nuc_mask3d = nuc_mask3d & z_keep[:, None, None]
+
         proj2d = nuc_mask3d.max(axis=0)            # (Y,X)
 
-        hard_fail: List[str] = []
 
         # Z presence & focus profile
         z_presence = nuc_mask3d.reshape(Z, -1).any(axis=1)
@@ -406,10 +523,13 @@ def run_strict_qc(
         z_peak_in_middle = 0.0
         if z_indices.size > 0:
             mid = (z_indices[0] + z_indices[-1]) / 2.0
-            peak = int(np.argmax(foc))
+            foc2 = foc.copy()
+            foc2[~z_presence] = -1e9  # ignore empty slices
+            peak = int(np.argmax(foc2))
             if abs(peak - mid) <= params.z_peak_within_middle:
                 z_peak_in_middle = 1.0
-        z_unimodal = _z_profile_unimodal(foc, rel=params.bimodal_rel)
+        # unimodality should also consider only present slices
+        z_unimodal = _z_profile_unimodal(foc[z_presence], rel=params.bimodal_rel)
 
         # 2D MIP coherence
         iou2d = 0.0; area_ratio = 0.0; centroid_delta_ok = False
@@ -417,11 +537,13 @@ def run_strict_qc(
             proj_centroid = _centroid(proj2d)
             proj_radius = _equivalent_radius(proj2d)
             match_label = 0; best_d = 1e9
-            for reg in regionprops(mip_labels2d.astype(np.int32)):
-                cx, cy = float(reg.centroid[1]), float(reg.centroid[0])
-                d = float(np.hypot(cx - proj_centroid[0], cy - proj_centroid[1]))
-                if d < best_d:
-                    best_d = d; match_label = int(reg.label)
+            if mip_centroids is not None and mip_centroids.size > 0:
+                proj_centroid = _centroid(proj2d)
+                dx = mip_centroids[:, 1] - proj_centroid[0]
+                dy = mip_centroids[:, 2] - proj_centroid[1]
+                k = int(np.argmin(dx*dx + dy*dy))
+                match_label = int(mip_centroids[k, 0])
+                best_d = float(np.sqrt(dx[k]*dx[k] + dy[k]*dy[k]))
             mip_match = (mip_labels2d == match_label)
             iou2d = _iou(proj2d, mip_match)
             area_ratio = float(proj2d.sum()) / float(mip_match.sum() + 1e-8) if mip_match.any() else 0.0
@@ -452,6 +574,9 @@ def run_strict_qc(
             y0, y1 = int(y_idx.min()), int(y_idx.max()) + 1
             x0, x1 = int(x_idx.min()), int(x_idx.max()) + 1
 
+            # mask crop MUST be defined before corr/leakage computations
+            nmask_crop = nuc_mask3d[z0:z1, y0:y1, x0:x1]
+
             Cstack = []
             nuc_raw_crop = raw_multichannel[z0:z1, nuc_idx, y0:y1, x0:x1].astype(np.float32)
             Cstack.append(nuc_raw_crop)
@@ -461,13 +586,12 @@ def run_strict_qc(
                 Cstack.append(raw_multichannel[z0:z1, int(ch), y0:y1, x0:x1].astype(np.float32))
             Cstack = np.stack(Cstack, axis=0) if len(Cstack) > 1 else np.asarray(Cstack)
 
-            max_corr = _pairwise_channel_corr(Cstack, (nuc_raw_crop > 0)) if Cstack.ndim == 4 else 0.0
+            max_corr = _pairwise_channel_corr(Cstack, nmask_crop) if Cstack.ndim == 4 else 0.0
             if max_corr > params.channel_corr_max:
                 hard_fail.append('CHANNEL_DUP')
 
             leakage_ok = True
             leakage_max_observed = 0.0
-            nmask_crop = nuc_mask3d[z0:z1, y0:y1, x0:x1]
             for name, ch in channel_mapping.items():
                 if name == 'nuclear':
                     continue
@@ -756,7 +880,7 @@ def apply_and_save_strict_qc(
     csv_name: str = "qc_report.csv",
 ):
     """Utility for batch scripts: runs strict QC, saves CSV (and kept labels TIFF)."""
-    from tifffile import imsave
+    from tifffile import imwrite
     os.makedirs(out_dir, exist_ok=True)
     qc_rows, kept_ids, kept_labels = run_strict_qc(
         unified_stack=unified_stack,
@@ -767,7 +891,7 @@ def apply_and_save_strict_qc(
     )
     save_qc_report(qc_rows, os.path.join(out_dir, csv_name))
     if save_kept_tiff:
-        imsave(os.path.join(out_dir, kept_tiff_name), kept_labels.astype(np.uint16))
+        imwrite(os.path.join(out_dir, kept_tiff_name), kept_labels.astype(np.uint16))
     return qc_rows, kept_ids, kept_labels
 
 

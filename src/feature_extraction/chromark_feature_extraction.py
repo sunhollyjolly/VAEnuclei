@@ -30,12 +30,6 @@ except Exception:
     run_nuclear_chromatin_feat_ext = None  # type: ignore
     _NMCO_AVAILABLE = False
 
-# ============================================================
-# Global internal constants (not user-configurable by request)
-# ============================================================
-# This is the only posterior cut used for the GMM thresholding.
-_POSTERIOR_CUT_GLOBAL = 0.90
-
 
 # =========================
 # Parameters & small utils
@@ -43,22 +37,40 @@ _POSTERIOR_CUT_GLOBAL = 0.90
 @dataclass
 class ChromarkParams:
     # ---- surface marker logic ----
-    surface_markers: Tuple[str, ...] = ("CD3", "CD4", "CD8", "CD14", "CD25", "CD69", "CD19")
+    # Default now means: discover all channels whose names start with CD.
+    # Examples: CD3, CD4, CD8, CD14, CD19, CD25, CD41, CD69, etc.
+    surface_markers: Tuple[str, ...] = ("CD*",)
+
+    # Surface-marker signal band.
+    # ring_px_2d: outside-nucleus band thickness.
+    # inner_ring_px_2d: optional inside-nucleus boundary band.
+    #   0 = original outside-only behavior.
+    #   1 is useful for CD41-like membrane signals when masks are slightly too large.
     ring_px_2d: int = 4
+    inner_ring_px_2d: int = 0
     ring_vox_3d: int = 1
     outer_ring_px_2d: int = 6
     z_min_run_len: int = 4
 
-    # NEW: require at least N z-slices for a channel to be used
+    # Require at least N z-slices for a channel to be used.
     min_z_slices_per_channel: int = 3
 
-    posterior_cut: float = 0.95  # IGNORED (we use _POSTERIOR_CUT_GLOBAL)
+    # GMM thresholding.
+    # This is now actually used; no hidden global posterior cut.
+    posterior_cut: float = 0.90
     use_log1p: bool = True
     topk_for_fit: int = 3
     median_smooth_z: int = 3
+
+    # Z-consistency / quality rules.
     coverage_frac_min: float = 0.30
-    enrichment_floor: float = 0.05
     ring_border_max_frac: float = 0.20
+
+    # GMM fallback behavior when too few positive values exist.
+    # No floor/cap is used.
+    gmm_min_n: int = 5
+    gmm_fallback_quantile: float = 0.90
+
     min_size_vox: int = 200
     rdp_bins: int = 10
     voxel_size: Tuple[float, float, float] = (1, 1, 1)
@@ -66,6 +78,7 @@ class ChromarkParams:
     use_nmco: bool = True
     nmco_mode: str = "max"
     nmco_prefix: str = "nmco__"
+
 
 def _sorted_by_z(files: List[str]) -> List[str]:
     def znum(p):
@@ -163,11 +176,8 @@ def describe_image_intensities(image: np.ndarray, description: str, mask: np.nda
             f"skewness_{description}_int": np.nan,
         }
 
-    # "rel_*_int" in your original code is effectively mean intensity in mask
-    # because masked.sum()/volume == mean over masked region (if no NaNs).
     rel_mean = float(np.mean(vals))
 
-    # kurtosis import is from scipy.stats.mstats (masked-safe), but we pass plain array anyway.
     try:
         k = float(kurtosis(vals))
     except Exception:
@@ -193,7 +203,7 @@ def describe_image_intensities(image: np.ndarray, description: str, mask: np.nda
 
 def get_radial_profile_masks(mask, selem=None, max_steps: Optional[int] = None):
     """
-    Build successive erosions until empty (or max_steps).
+    Build successive erosions until empty or max_steps.
     Works for 2D or 3D masks.
     """
     m = np.array(mask, dtype=bool)
@@ -201,7 +211,6 @@ def get_radial_profile_masks(mask, selem=None, max_steps: Optional[int] = None):
         selem = get_selem_z_xy_resolution(k=5)
 
     if max_steps is None:
-        # conservative bound: smaller spatial extent
         if m.ndim == 2:
             max_steps = int(min(m.shape))
         else:
@@ -220,7 +229,7 @@ def get_radial_profile_masks(mask, selem=None, max_steps: Optional[int] = None):
 
 def get_radial_distribution(image, object_mask, bins=10, selem=None):
     """
-    Radial distribution profile (RDP) for one object mask.
+    Radial distribution profile for one object mask.
     Returns length=bins array.
     Safe when mask is empty.
     """
@@ -239,7 +248,6 @@ def get_radial_distribution(image, object_mask, bins=10, selem=None):
     rp_masks = get_radial_profile_masks(sliced_mask, selem=selem)
     rdp = [float(np.sum(sliced_image * m.astype(np.uint8))) for m in rp_masks]
 
-    # find first zero => mask vanished; clip
     zpos = (rdp.index(0.0) + 1) if (0.0 in rdp) else len(rdp)
     rdp = np.array(rdp[:zpos], dtype=float)
 
@@ -256,7 +264,6 @@ def get_radial_distribution(image, object_mask, bins=10, selem=None):
     return spl(radii_new).astype(float)
 
 
-
 def get_chromatin_features_3d(
     dapi_image: np.ndarray,
     nucleus_mask: np.ndarray,
@@ -267,7 +274,6 @@ def get_chromatin_features_3d(
 ):
     nm = np.array(nucleus_mask, dtype=bool)
     if not np.any(nm):
-        # consistent keys, but NaNs
         features = {
             "rel_hc_volume": np.nan,
             "rel_ec_volume": np.nan,
@@ -303,7 +309,6 @@ def get_chromatin_features_3d(
     return features
 
 
-
 def compute_all_morphological_chromatin_features_3d(
     dapi_image: np.ndarray,
     nucleus_mask: np.ndarray,
@@ -327,7 +332,6 @@ def compute_all_morphological_chromatin_features_3d(
     )
     morph = {k: v[0] for k, v in morph.items()}
 
-    # mark as 3D to avoid collisions with nmco features
     rename_map = {
         "equivalent_diameter": "equivalent_diameter_3d",
         "extent": "extent_3d",
@@ -341,7 +345,9 @@ def compute_all_morphological_chromatin_features_3d(
 
     morph["nuclear_volume"] = int(np.sum(nucleus_mask))
     morph["convex_hull_vol"] = int(np.sum(morph["convex_image"]))
-    morph["concavity_3d"] = (morph["convex_hull_vol"] - morph["nuclear_volume"]) / max(1, morph["convex_hull_vol"])
+    morph["concavity_3d"] = (
+        morph["convex_hull_vol"] - morph["nuclear_volume"]
+    ) / max(1, morph["convex_hull_vol"])
     del morph["convex_image"]
 
     try:
@@ -383,6 +389,41 @@ def _ring_mask_2d(mask2d: np.ndarray, r: int) -> np.ndarray:
     )
 
 
+def _inner_ring_mask_2d(mask2d: np.ndarray, r: int) -> np.ndarray:
+    """
+    Thin shell just inside the nuclear mask boundary.
+    This helps when surface-marker signal slightly overlaps the nuclear mask edge.
+    """
+    m = mask2d.astype(bool)
+
+    if r <= 0 or not np.any(m):
+        return np.zeros_like(m, dtype=bool)
+
+    selem2d = morphology.disk(r)
+    eroded = morphology.erosion(m, selem2d)
+    return np.logical_and(m, ~eroded)
+
+
+def _surface_band_mask_2d(mask2d: np.ndarray, outer_px: int, inner_px: int = 0) -> np.ndarray:
+    """
+    Surface-marker band.
+
+    outer_px:
+        Outside-nucleus ring thickness.
+
+    inner_px:
+        Inside-nucleus boundary thickness.
+        inner_px=0 reproduces old outside-only behavior.
+    """
+    outer_shell = _ring_mask_2d(mask2d, outer_px)
+
+    if inner_px <= 0:
+        return outer_shell
+
+    inner_shell = _inner_ring_mask_2d(mask2d, inner_px)
+    return np.logical_or(outer_shell, inner_shell)
+
+
 def _outer_ring_mask_2d(mask2d: np.ndarray, r: int, outer_r: int) -> np.ndarray:
     if outer_r <= 0:
         return np.zeros_like(mask2d, dtype=bool)
@@ -407,7 +448,7 @@ def _ring_border_fraction(mask2d_ring: np.ndarray) -> float:
 
 
 # =========================
-# Robust thresholding (no sklearn)
+# Robust thresholding without sklearn
 # =========================
 def _two_gaussian_em(X: np.ndarray, max_iter: int = 100) -> Tuple[float, float, float, float, float]:
     X = X.ravel().astype(float)
@@ -458,28 +499,47 @@ def _two_gaussian_em(X: np.ndarray, max_iter: int = 100) -> Tuple[float, float, 
 def _gmm_threshold(
     x: np.ndarray,
     use_log1p: bool = True,
-    floor: float = 0.03,
-    cap: float = 0.18,
+    posterior_cut: float = 0.90,
+    min_n: int = 5,
+    fallback_quantile: float = 0.90,
 ) -> Tuple[float, str]:
     """
-    Threshold for per-cell E_topK.
-    Uses global posterior cut (_POSTERIOR_CUT_GLOBAL).
+    Threshold for per-cell marker score.
+
+    Changes from the previous implementation:
+      - No hard-coded cap=0.18.
+      - No floor.
+      - No min(thr_em, thr_robust).
+      - Uses posterior_cut passed from ChromarkParams.
+      - Falls back to a quantile only when GMM cannot be fit or no posterior crossing exists.
     """
+    x = np.asarray(x, dtype=float)
     x = x[np.isfinite(x)]
+
     if x.size == 0:
         return np.nan, "none"
 
+    posterior_cut = float(posterior_cut)
+    if not (0.0 < posterior_cut < 1.0):
+        raise ValueError(f"posterior_cut must be between 0 and 1, got {posterior_cut}")
+
+    fallback_quantile = float(fallback_quantile)
+    if not (0.0 < fallback_quantile < 1.0):
+        raise ValueError(f"fallback_quantile must be between 0 and 1, got {fallback_quantile}")
+
     eps = 1e-6
     x_pos = x[x > eps]
-    if x_pos.size < 5:
-        thr = np.quantile(x[x >= 0], 0.90) if np.any(x >= 0) else floor
-        return float(np.clip(thr, floor, cap)), "fallback"
 
-    med = float(np.median(x_pos))
-    mad = float(np.median(np.abs(x_pos - med))) + 1e-9
-    thr_robust = med + 3.0 * mad
+    if x_pos.size < int(min_n):
+        x_nonneg = x[x >= 0]
+        if x_nonneg.size == 0:
+            return np.nan, "none"
+
+        thr = float(np.quantile(x_nonneg, fallback_quantile))
+        return thr, "fallback_quantile"
 
     X = np.log1p(x_pos) if use_log1p else x_pos
+
     mu1, s1, pi1, mu2, s2 = _two_gaussian_em(X)
 
     if mu1 >= mu2:
@@ -489,22 +549,26 @@ def _gmm_threshold(
         hi_mu, hi_s, hi_pi = mu2, s2, 1.0 - pi1
         lo_mu, lo_s, lo_pi = mu1, s1, pi1
 
-    grid = np.linspace(min(X), max(X), 512)
+    grid = np.linspace(float(np.min(X)), float(np.max(X)), 512)
 
     def _n(m, s, xv):
-        s = max(s, 1e-6)
+        s = max(float(s), 1e-6)
         return np.exp(-0.5 * ((xv - m) / s) ** 2) / (s * np.sqrt(2 * np.pi))
 
     num_hi = hi_pi * _n(hi_mu, hi_s, grid)
     num_lo = lo_pi * _n(lo_mu, lo_s, grid)
     post_hi = num_hi / (num_hi + num_lo + 1e-18)
 
-    target = float(np.clip(_POSTERIOR_CUT_GLOBAL, 0.50, 0.99))
-    thr_X = float(grid[int(np.argmin(np.abs(post_hi - target)))])
-    thr_em = float(np.expm1(thr_X)) if use_log1p else thr_X
+    eligible = np.where(post_hi >= posterior_cut)[0]
 
-    thr = min(thr_em, thr_robust)
-    return float(np.clip(thr, floor, cap)), "gmm"
+    if eligible.size == 0:
+        thr = float(np.quantile(x_pos, fallback_quantile))
+        return thr, "fallback_no_posterior_crossing"
+
+    thr_X = float(grid[int(eligible[0])])
+    thr = float(np.expm1(thr_X)) if use_log1p else thr_X
+
+    return float(thr), "gmm"
 
 
 # =========================
@@ -517,6 +581,7 @@ def _surface_enrichment_series(
     ring_px: int,
     outer_px: int,
     median_k: int,
+    inner_px: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     Z, H, W = marker_z.shape
     E = np.full(Z, np.nan, dtype=float)
@@ -528,8 +593,11 @@ def _surface_enrichment_series(
         nuc = nuc_z[z] > 0
         if not np.any(nuc):
             continue
-        ring = _ring_mask_2d(nuc, ring_px)
+
+        outer_signal_ring = _ring_mask_2d(nuc, ring_px)
+        ring = _surface_band_mask_2d(nuc, outer_px=ring_px, inner_px=inner_px)
         outer = _outer_ring_mask_2d(nuc, ring_px, outer_px)
+
         if ring.sum() == 0 or outer.sum() == 0:
             continue
 
@@ -543,7 +611,9 @@ def _surface_enrichment_series(
 
         E[z] = (float(np.mean(ring_vals)) - outer_med) / (float(np.median(nuc_vals)) + eps)
         C[z] = float(np.mean(ring_vals > thr_bg))
-        B[z] = _ring_border_fraction(ring)
+
+        # Border artifact is better checked on the outside ring only.
+        B[z] = _ring_border_fraction(outer_signal_ring)
 
     E = _median_filter1d(E, median_k)
     return E, C, B
@@ -566,30 +636,43 @@ def _assemble_label_stack_from_masks(masks_cell_dir: str) -> np.ndarray:
 CHAN_SYNONYMS = {"nuclear": ["nuclear", "dapi", "dna"]}
 
 
-def _load_channel_stack(raw_cell_dir: str, cell_id: int, name: str) -> Optional[np.ndarray]:
+def _channel_search_roots(raw_cell_dir: str) -> List[str]:
     parent = os.path.dirname(raw_cell_dir)
     proc_root = os.path.join(os.path.dirname(parent), "processed_single_channel")
 
-    search_roots = [raw_cell_dir]
-    if os.path.isdir(proc_root):
-        search_roots.insert(0, os.path.join(proc_root, os.path.basename(raw_cell_dir)))
+    roots = [raw_cell_dir]
 
+    proc_cell_dir = os.path.join(proc_root, os.path.basename(raw_cell_dir))
+    if os.path.isdir(proc_cell_dir):
+        roots.insert(0, proc_cell_dir)
+
+    return roots
+
+
+def _load_channel_stack(raw_cell_dir: str, cell_id: int, name: str) -> Optional[np.ndarray]:
     candidates = [name]
     if name.lower() in CHAN_SYNONYMS:
         candidates = CHAN_SYNONYMS[name.lower()]
 
-    for root in search_roots:
+    for root in _channel_search_roots(raw_cell_dir):
         if not os.path.isdir(root):
             continue
+
         flist = os.listdir(root)
         files = []
+
         for cand in candidates:
-            pat = re.compile(rf"^{cell_id}_{re.escape(cand)}_(\d+)\.tif$", flags=re.IGNORECASE)
+            pat = re.compile(
+                rf"^{cell_id}_{re.escape(cand)}_(\d+)\.tif$",
+                flags=re.IGNORECASE,
+            )
             for fname in flist:
                 if pat.match(fname):
                     files.append(os.path.join(root, fname))
+
         if files:
             return _read_stack(files)
+
     return None
 
 
@@ -600,6 +683,102 @@ def _load_first_available(raw_cell_dir: str, cell_id: int, names: List[str]) -> 
             return stk, nm
     return None, None
 
+
+def _wildcard_to_regex(pattern: str) -> re.Pattern:
+    escaped = re.escape(pattern).replace(r"\*", ".*")
+    return re.compile(rf"^{escaped}$", flags=re.IGNORECASE)
+
+
+def _discover_marker_channels(raw_cell_dir: str, cell_id: int, marker_specs: Tuple[str, ...]) -> List[str]:
+    """
+    Resolve marker specs into actual channel names for this cell.
+
+    Example:
+      surface_markers=("CD*",) discovers CD3, CD4, CD8, CD41, etc.
+      surface_markers=("CD41",) uses CD41 only.
+
+    File pattern expected:
+      {cell_id}_{channel}_{z}.tif
+    """
+    exact_markers = []
+    wildcard_specs = []
+
+    for spec in marker_specs:
+        spec = str(spec).strip()
+        if not spec:
+            continue
+        if "*" in spec:
+            wildcard_specs.append(spec)
+        else:
+            exact_markers.append(spec)
+
+    discovered = []
+
+    # Exact markers first, preserving user order.
+    for m in exact_markers:
+        discovered.append(m)
+
+    if not wildcard_specs:
+        # de-duplicate case-insensitively
+        out = []
+        seen = set()
+        for m in discovered:
+            key = m.lower()
+            if key not in seen:
+                out.append(m)
+                seen.add(key)
+        return out
+
+    wildcard_res = [_wildcard_to_regex(spec) for spec in wildcard_specs]
+
+    excluded = {
+        "nuclear",
+        "dapi",
+        "dna",
+        "h3k27ac",
+        "h3k9me3",
+    }
+
+    file_pat = re.compile(
+        rf"^{cell_id}_(?P<channel>.+)_(?P<z>\d+)\.tif$",
+        flags=re.IGNORECASE,
+    )
+
+    for root in _channel_search_roots(raw_cell_dir):
+        if not os.path.isdir(root):
+            continue
+
+        for fname in os.listdir(root):
+            m = file_pat.match(fname)
+            if not m:
+                continue
+
+            channel = m.group("channel")
+            cl = channel.lower()
+
+            if cl in excluded:
+                continue
+
+            if any(rx.match(channel) for rx in wildcard_res):
+                discovered.append(channel)
+
+    def natural_key(s: str):
+        m = re.match(r"([A-Za-z]+)(\d+)(.*)", s)
+        if m:
+            return (m.group(1).lower(), int(m.group(2)), m.group(3).lower())
+        return (s.lower(), -1, "")
+
+    out = []
+    seen = set()
+    for m in sorted(discovered, key=natural_key):
+        key = m.lower()
+        if key not in seen:
+            out.append(m)
+            seen.add(key)
+
+    return out
+
+
 def _area_features_above_thr(
     img: np.ndarray,
     mask: np.ndarray,
@@ -607,11 +786,9 @@ def _area_features_above_thr(
     k_mad: float = 3.0,
 ) -> Dict[str, float]:
     """
-    Robust 'high-signal' area/volume features inside mask.
+    Robust high-signal area/volume features inside mask.
 
     Threshold = median(masked) + k_mad * MAD(masked)
-    Returns fraction/count + threshold stats.
-    Works for 2D or 3D arrays.
     """
     m = mask.astype(bool)
     if img.shape != m.shape:
@@ -645,10 +822,11 @@ def _area_features_above_thr(
         f"{prefix}__mask_count": float(vals.size),
     }
 
+
 def _extract_nmco_features_2d(raw2d: np.ndarray, lab2d: np.ndarray, prefix: str) -> Dict[str, float]:
     """
-    NMCO features for a SINGLE cell ROI (label image is binary {0,1}).
-    Returns {prefix + feat_name: value}.
+    NMCO features for a single cell ROI.
+    Label image is binary {0,1}.
     """
     if not _NMCO_AVAILABLE or run_nuclear_chromatin_feat_ext is None:
         return {}
@@ -678,8 +856,10 @@ def _extract_nmco_features_2d(raw2d: np.ndarray, lab2d: np.ndarray, prefix: str)
                 row = nonzero.iloc[0] if len(nonzero) else df.iloc[0]
             else:
                 row = df.iloc[0]
+
             d = row.to_dict()
             d.pop("label", None)
+
             return {
                 f"{prefix}{k}": (float(v) if np.isfinite(v) else np.nan)
                 for k, v in d.items()
@@ -707,8 +887,8 @@ def extract_features_for_cell(
 ) -> Tuple[pd.Series, Dict[str, Dict[str, np.ndarray]]]:
     """
     Returns:
-      row: pd.Series (includes 'label')
-      surface_series: marker -> {'E','cov','border'} used later for boolean calls
+      row: pd.Series, includes label
+      surface_series: marker -> {'E', 'cov', 'border'} used later for boolean calls
     """
     mask_z = _assemble_label_stack_from_masks(masks_cell_dir)
     Z = mask_z.shape[0]
@@ -718,18 +898,14 @@ def extract_features_for_cell(
     if dapi is None:
         raise RuntimeError(f"Missing nuclear/DAPI stack for cell {cell_id}")
 
-    # Optional epi markers (features only) — load BOTH if present
     epi_stacks: Dict[str, np.ndarray] = {}
     for epi in ("H3K27Ac", "H3K9me3"):
         stk = _load_channel_stack(raw_cell_dir, cell_id, epi)
         if stk is not None:
-            epi_stacks[epi.lower()] = stk  # keys: "h3k27ac", "h3k9me3"
+            epi_stacks[epi.lower()] = stk
 
-
-    # sanitize mask
     mask_z = morphology.remove_small_objects(mask_z.astype(bool), min_size=params.min_size_vox)
 
-    # 3D morphology + chromatin
     m3d = compute_all_morphological_chromatin_features_3d(
         dapi_image=dapi,
         nucleus_mask=mask_z,
@@ -737,43 +913,37 @@ def extract_features_for_cell(
         selem=get_selem_z_xy_resolution(),
     )
 
-    # DAPI 3D intensities (keep)
     f_dna_3d = describe_image_intensities(dapi, "dna_3d", mask_z)
 
-    # IMPORTANT: we do NOT export Chromark legacy dna_2d block
-    # We only compute internal scalars for normalization
     dapi2d_max = dapi.max(axis=0)
     mask2d_max = mask_z.max(axis=0)
     dna2d_mean = float(np.mean(dapi2d_max[mask2d_max])) if np.any(mask2d_max) else np.nan
     dna3d_mean = float(f_dna_3d.get("mean_dna_3d_int", np.nan))
 
-    # NMCO 2D DAPI features (the ONLY exported 2D DAPI block)
     f_nmco: Dict[str, float] = {}
     if params.use_nmco:
         if not _NMCO_AVAILABLE:
             raise RuntimeError("params.use_nmco=True but nmco is not importable in this environment.")
+
         if params.nmco_mode.lower() == "mid":
             raw2d = dapi[mid].astype(np.float32, copy=False)
             lab2d = (mask_z[mid] > 0).astype(np.uint16)
         else:
             raw2d = dapi2d_max.astype(np.float32, copy=False)
             lab2d = (mask2d_max > 0).astype(np.uint16)
+
         lab2d[lab2d > 0] = 1
         f_nmco = _extract_nmco_features_2d(raw2d, lab2d, prefix=params.nmco_prefix)
 
-    # Epigenetic (optional): intensities + AREA/VOLUME FRACTIONS inside nucleus
     f_epi_3d: Dict[str, float] = {}
     f_epi_2d: Dict[str, float] = {}
     f_epi_area_3d: Dict[str, float] = {}
     f_epi_area_2d: Dict[str, float] = {}
 
-    # compute for BOTH epi markers if they exist
     for epi_tag, h3 in epi_stacks.items():
-        # intensity summaries (keep)
         f_epi_3d.update(describe_image_intensities(h3, f"{epi_tag}_3d", mask_z))
         f_epi_2d.update(describe_image_intensities(h3.max(axis=0), f"{epi_tag}_2d", mask2d_max))
 
-        # robust high-signal fractions
         f_epi_area_3d.update(_area_features_above_thr(
             img=h3,
             mask=mask_z,
@@ -789,11 +959,16 @@ def extract_features_for_cell(
             k_mad=3.0,
         ))
 
-    # Surface markers: load ONCE, enforce min Z, and align Z to avoid crashes
     surface_series: Dict[str, Dict[str, np.ndarray]] = {}
     marker_stacks: Dict[str, np.ndarray] = {}
 
-    for sm in params.surface_markers:
+    resolved_surface_markers = _discover_marker_channels(
+        raw_cell_dir=raw_cell_dir,
+        cell_id=cell_id,
+        marker_specs=params.surface_markers,
+    )
+
+    for sm in resolved_surface_markers:
         stk = _load_channel_stack(raw_cell_dir, cell_id, sm)
         if stk is None:
             continue
@@ -802,18 +977,22 @@ def extract_features_for_cell(
         marker_stacks[sm] = stk
 
     nuc_mid = mask_z[mid]
-    ring_mid = _ring_mask_2d(nuc_mid, params.ring_px_2d)
+    ring_mid = _surface_band_mask_2d(
+        nuc_mid,
+        outer_px=params.ring_px_2d,
+        inner_px=params.inner_ring_px_2d,
+    )
+
     surface_feats_all: Dict[str, float] = {}
 
     for sm, stk in marker_stacks.items():
-        # --- Align Z across marker / dapi / mask to prevent indexing/shape errors ---
         Z0 = min(stk.shape[0], dapi.shape[0], mask_z.shape[0])
         if Z0 < params.min_z_slices_per_channel:
             continue
 
-        stk0  = stk[:Z0]
+        stk0 = stk[:Z0]
         dapi0 = dapi[:Z0]
-        m0    = mask_z[:Z0]
+        m0 = mask_z[:Z0]
 
         E, C, B = _surface_enrichment_series(
             marker_z=stk0,
@@ -822,37 +1001,39 @@ def extract_features_for_cell(
             ring_px=params.ring_px_2d,
             outer_px=params.outer_ring_px_2d,
             median_k=params.median_smooth_z,
+            inner_px=params.inner_ring_px_2d,
         )
+
         surface_series[sm] = {"E": E, "cov": C, "border": B}
 
         ring3d0 = _ring_mask_3d(m0, params.ring_vox_3d)
 
-        feats_3d_ring = describe_image_intensities(stk0, f"{sm.lower()}_ring_3d", ring3d0)
-        feats_3d_in   = describe_image_intensities(stk0, f"{sm.lower()}_3d", m0)
-        feats_2d_ring = describe_image_intensities(stk0.max(axis=0), f"{sm.lower()}_ring_2d", ring_mid)
-        feats_2d_in   = describe_image_intensities(stk0.max(axis=0), f"{sm.lower()}_2d", nuc_mid)
+        sm_lower = sm.lower()
 
+        feats_3d_ring = describe_image_intensities(stk0, f"{sm_lower}_ring_3d", ring3d0)
+        feats_3d_in = describe_image_intensities(stk0, f"{sm_lower}_3d", m0)
+        feats_2d_ring = describe_image_intensities(stk0.max(axis=0), f"{sm_lower}_ring_2d", ring_mid)
+        feats_2d_in = describe_image_intensities(stk0.max(axis=0), f"{sm_lower}_2d", nuc_mid)
 
         if params.ring_for_rel:
-            row_rel_2d = feats_2d_ring.get(f"mean_{sm.lower()}_ring_2d_int", np.nan)
-            row_rel_3d = feats_3d_ring.get(f"mean_{sm.lower()}_ring_3d_int", np.nan)
+            row_rel_2d = feats_2d_ring.get(f"mean_{sm_lower}_ring_2d_int", np.nan)
+            row_rel_3d = feats_3d_ring.get(f"mean_{sm_lower}_ring_3d_int", np.nan)
         else:
-            row_rel_2d = feats_2d_in.get(f"mean_{sm.lower()}_2d_int", np.nan)
-            row_rel_3d = feats_3d_in.get(f"mean_{sm.lower()}_3d_int", np.nan)
+            row_rel_2d = feats_2d_in.get(f"mean_{sm_lower}_2d_int", np.nan)
+            row_rel_3d = feats_3d_in.get(f"mean_{sm_lower}_3d_int", np.nan)
 
-        # rel_* (DNA-normalized): uses internal dna2d_mean/dna3d_mean; not exporting dna_2d features.
         feats_surface = {}
         feats_surface.update(feats_2d_in)
         feats_surface.update(feats_2d_ring)
         feats_surface.update(feats_3d_in)
         feats_surface.update(feats_3d_ring)
 
-        feats_surface[f"rel_{sm.lower()}_2d_int"] = (
+        feats_surface[f"rel_{sm_lower}_2d_int"] = (
             float(row_rel_2d) / (dna2d_mean + 1e-9)
             if np.isfinite(row_rel_2d) and np.isfinite(dna2d_mean)
             else np.nan
         )
-        feats_surface[f"rel_{sm.lower()}_3d_int"] = (
+        feats_surface[f"rel_{sm_lower}_3d_int"] = (
             float(row_rel_3d) / (dna3d_mean + 1e-9)
             if np.isfinite(row_rel_3d) and np.isfinite(dna3d_mean)
             else np.nan
@@ -865,7 +1046,7 @@ def extract_features_for_cell(
             if k.startswith("rel_"):
                 surface_feats_all[k] = v
             else:
-                surface_feats_all[f"{sm.lower()}__{k}"] = v
+                surface_feats_all[f"{sm_lower}__{k}"] = v
 
     row = {"label": int(cell_id)}
     row.update(m3d)
@@ -881,7 +1062,7 @@ def extract_features_for_cell(
 
 
 # =========================
-# Boolean calling (global fit + z-rule)
+# Boolean calling
 # =========================
 def _apply_z_consistency(
     E_z: np.ndarray,
@@ -890,10 +1071,20 @@ def _apply_z_consistency(
     thr: float,
     params: ChromarkParams,
 ) -> bool:
-    ok = (E_z > thr) & (C_z >= params.coverage_frac_min) & np.isfinite(E_z) & np.isfinite(C_z)
+    if not np.isfinite(thr):
+        return False
+
+    ok = (
+        (E_z > thr)
+        & (C_z >= params.coverage_frac_min)
+        & np.isfinite(E_z)
+        & np.isfinite(C_z)
+    )
+
     mid = _middle_z(len(E_z))
     if np.isfinite(B_z[mid]) and B_z[mid] > params.ring_border_max_frac:
         return False
+
     return _longest_run(ok) >= params.z_min_run_len
 
 
@@ -907,8 +1098,8 @@ def _to_label_int(x: Any) -> Optional[int]:
 
 def _merge_nmco_csv_if_provided(feats: pd.DataFrame, nmco_features_path: Optional[str]) -> pd.DataFrame:
     """
-    If user provides an external NMCO CSV: merge it (label-aligned).
-    External NMCO columns will override overlaps (except 'label').
+    If user provides an external NMCO CSV: merge it label-aligned.
+    External NMCO columns override overlaps except label.
     """
     if nmco_features_path is None:
         return feats
@@ -918,8 +1109,8 @@ def _merge_nmco_csv_if_provided(feats: pd.DataFrame, nmco_features_path: Optiona
 
     nmco_df = pd.read_csv(nmco_features_path)
     nmco_df.columns = [str(c).strip() for c in nmco_df.columns]
+
     if "label" not in nmco_df.columns:
-        # accept label as index or first col (often cell_id)
         nmco_df = nmco_df.rename_axis("label").reset_index()
 
     nmco_df["label"] = nmco_df["label"].apply(_to_label_int).astype("Int64")
@@ -934,7 +1125,34 @@ def _merge_nmco_csv_if_provided(feats: pd.DataFrame, nmco_features_path: Optiona
     merged = nmco_df.merge(chromark_only, on="label", how="left")
     return merged
 
+
 _EPI_MARKERS = ("h3k9me3", "h3k27ac")
+
+
+def _surface_col_matches(c: str, marker_specs: Tuple[str, ...]) -> bool:
+    cl = c.lower()
+
+    for spec in marker_specs:
+        spec = str(spec).strip().lower()
+        if not spec:
+            continue
+
+        if "*" in spec:
+            prefix = spec.split("*", 1)[0]
+            if cl.startswith(f"{prefix}__"):
+                return True
+            if cl.startswith(f"rel_{prefix}"):
+                return True
+        else:
+            if cl.startswith(f"{spec}__"):
+                return True
+            if cl.startswith(f"rel_{spec}_"):
+                return True
+            if cl.startswith(f"rel_{spec}"):
+                return True
+
+    return False
+
 
 def _reorder_output_columns(df: pd.DataFrame, params: ChromarkParams) -> pd.DataFrame:
     cols = list(df.columns)
@@ -942,42 +1160,32 @@ def _reorder_output_columns(df: pd.DataFrame, params: ChromarkParams) -> pd.Data
         return df
 
     nmco_prefix = getattr(params, "nmco_prefix", "nmco__")
-    surface_markers = [sm.lower() for sm in getattr(params, "surface_markers", ())]
 
     label_cols = ["label"]
 
-    # 2D (NMCO-only by your design)
     nmco_cols = sorted([c for c in cols if c.startswith(nmco_prefix)])
 
-    # boolean flags
     bool_cols = [c for c in cols if c.endswith("_positive")]
 
-    # epigenetic (both 2D & 3D)
     epi_cols = [c for c in cols if any(m in c.lower() for m in _EPI_MARKERS)]
 
-    # surface marker block (both 2D & 3D + ring + rel_*)
-    def _is_surface(c: str) -> bool:
-        cl = c.lower()
-        for sm in surface_markers:
-            if cl.startswith(f"{sm}__"):
-                return True
-            if cl.startswith(f"rel_{sm}_"):
-                return True
-            if cl.startswith(f"rel_{sm}"):
-                return True
-        return False
+    surface_cols = [c for c in cols if _surface_col_matches(c, params.surface_markers)]
 
-    surface_cols = [c for c in cols if _is_surface(c)]
-
-    # 3D nucleus block = everything else (excluding the above groups)
     used = set(label_cols + nmco_cols + surface_cols + epi_cols + bool_cols)
     nucleus3d_cols = [c for c in cols if c not in used]
 
     ordered = label_cols + nmco_cols + nucleus3d_cols + surface_cols + epi_cols + bool_cols
-    # safety: keep any stragglers (shouldn’t happen)
     ordered += [c for c in cols if c not in set(ordered)]
 
     return df[ordered]
+
+
+def _natural_marker_key(s: str):
+    m = re.match(r"([A-Za-z]+)(\d+)(.*)", str(s))
+    if m:
+        return (m.group(1).lower(), int(m.group(2)), m.group(3).lower())
+    return (str(s).lower(), -1, "")
+
 
 # =========================
 # Public: folder runner
@@ -993,26 +1201,30 @@ def run_chromark_extraction(
     Expects:
       seg_dir/cell_patches/masks/cell_{i}/*.tif
       seg_dir/cell_patches/raw_single_channel/cell_{i}/{i}_{channel}_{z}.tif
-    QC (optional):
-      seg_dir/qc_results.csv OR seg_dir/cell_features.csv with ['label','qc_pass']
+
+    QC optional:
+      seg_dir/qc_results.csv OR seg_dir/cell_features.csv with ['label', 'qc_pass']
 
     Writes:
       seg_dir/nuclear_features.csv
-      seg_dir/marker_labels.csv (optional)
-      seg_dir/marker_labels.meta.json (only if marker labels written)
+      seg_dir/marker_labels.csv, optional
+      seg_dir/marker_labels.meta.json, only if marker labels written
 
     Returns:
-      (nuclear_features_df, marker_labels_df)
+      nuclear_features_df, marker_labels_df
     """
     masks_root = os.path.join(seg_dir, "cell_patches", "masks")
     raw_root = os.path.join(seg_dir, "cell_patches", "raw_single_channel")
+
     if not os.path.isdir(masks_root) or not os.path.isdir(raw_root):
         raise RuntimeError("Expected cell_patches/{masks,raw_single_channel} under seg_dir.")
 
     mask_cell_dirs = _collect_cell_dirs(masks_root)
     raw_cell_dirs = _collect_cell_dirs(raw_root)
+
     masks_by_id = {int(os.path.basename(d).split("_")[-1]): d for d in mask_cell_dirs}
     raw_by_id = {int(os.path.basename(d).split("_")[-1]): d for d in raw_cell_dirs}
+
     cell_ids = sorted(set(masks_by_id.keys()) & set(raw_by_id.keys()))
 
     rows: List[pd.Series] = []
@@ -1034,13 +1246,12 @@ def run_chromark_extraction(
 
     feats = pd.DataFrame(rows)
 
-    # Always write something
     nf_csv = os.path.join(seg_dir, "nuclear_features.csv")
+
     if feats.empty:
         pd.DataFrame(columns=["label"]).to_csv(nf_csv, index=False)
         return feats, pd.DataFrame(columns=["label"])
 
-    # QC filter (optional)
     qc_df = None
     for p in (os.path.join(seg_dir, "qc_results.csv"), os.path.join(seg_dir, "cell_features.csv")):
         if os.path.exists(p):
@@ -1059,88 +1270,127 @@ def run_chromark_extraction(
     if qc_df is not None:
         feats = feats.merge(qc_df, on="label", how="left")
         feats["qc_pass"] = feats["qc_pass"].fillna(False).astype(bool)
+
         if drop_qc_failed:
             feats = feats[feats["qc_pass"] == True].copy()
             passed_ids = feats["label"].astype(int).tolist()
-            series_map = {int(k): v for k, v in series_map.items() if int(k) in passed_ids}
+            series_map = {
+                int(k): v
+                for k, v in series_map.items()
+                if int(k) in passed_ids
+            }
 
     if feats.empty:
         pd.DataFrame(columns=["label"]).to_csv(nf_csv, index=False)
         return feats, pd.DataFrame(columns=["label"])
 
-    # Boolean calls per surface marker (Chromark legacy z-rule)
-    surface_markers_present = list(params.surface_markers)
-    thr_meta: Dict[str, Dict[str, float]] = {}
+    # Use markers actually discovered from the cell patch files.
+    surface_markers_present = sorted(
+        {
+            sm
+            for lab in feats["label"].astype(int).tolist()
+            for sm in series_map.get(int(lab), {}).keys()
+        },
+        key=_natural_marker_key,
+    )
+
+    thr_meta: Dict[str, Dict[str, Any]] = {}
     marker_labels_df = pd.DataFrame({"label": feats["label"].astype(int)})
 
     for sm in surface_markers_present:
-        # top-K stat per cell
         vals = []
+
         for lab in feats["label"].astype(int).tolist():
             SS = series_map.get(int(lab), {}).get(sm, {})
             Ez = SS.get("E", np.array([]))
             Ez = Ez[np.isfinite(Ez)]
+
             if Ez.size == 0:
                 vals.append(np.nan)
             else:
                 k = int(min(params.topk_for_fit, Ez.size))
                 vals.append(float(np.mean(np.sort(Ez)[-k:])))
+
         vec = np.array(vals, dtype=float)
         vec = vec[np.isfinite(vec)]
 
         thr, method = _gmm_threshold(
             vec,
             use_log1p=params.use_log1p,
-            floor=params.enrichment_floor,
+            posterior_cut=params.posterior_cut,
+            min_n=params.gmm_min_n,
+            fallback_quantile=params.gmm_fallback_quantile,
         )
 
         thr_meta[sm] = {
             "method": method,
-            "thr_on_E_topK": float(thr),
-            "posterior_cut_used": float(_POSTERIOR_CUT_GLOBAL),
+            "thr_on_E_topK": float(thr) if np.isfinite(thr) else None,
+            "posterior_cut_used": float(params.posterior_cut),
             "z_min_run_len": int(params.z_min_run_len),
             "coverage_frac_min": float(params.coverage_frac_min),
-            "enrichment_floor": float(params.enrichment_floor),
+            "ring_border_max_frac": float(params.ring_border_max_frac),
+
+            "ring_px_2d": int(params.ring_px_2d),
+            "inner_ring_px_2d": int(params.inner_ring_px_2d),
+            "outer_ring_px_2d": int(params.outer_ring_px_2d),
+            "ring_vox_3d": int(params.ring_vox_3d),
+
+            "topk_for_fit": int(params.topk_for_fit),
+            "use_log1p": bool(params.use_log1p),
+            "median_smooth_z": int(params.median_smooth_z),
+
+            "gmm_min_n": int(params.gmm_min_n),
+            "gmm_fallback_quantile": float(params.gmm_fallback_quantile),
+
+            "n_cells_for_fit": int(vec.size),
         }
 
         calls = []
+
         for lab in feats["label"].astype(int).tolist():
             SS = series_map.get(int(lab), {}).get(sm, None)
+
             if SS is None:
                 calls.append(False)
                 continue
+
             Ez, Cz, Bz = SS["E"], SS["cov"], SS["border"]
-            calls.append(_apply_z_consistency(Ez, Cz, Bz, float(thr), params))
+
+            calls.append(_apply_z_consistency(
+                E_z=Ez,
+                C_z=Cz,
+                B_z=Bz,
+                thr=float(thr),
+                params=params,
+            ))
 
         feats[f"{sm}_positive"] = np.array(calls, dtype=bool)
         marker_labels_df[f"{sm}_positive"] = feats[f"{sm}_positive"].astype(bool).values
 
-    # Drop qc_pass from the FINAL saved table (your preference)
     if "qc_pass" in feats.columns:
         feats = feats.drop(columns=["qc_pass"], errors="ignore")
 
-    # External NMCO CSV merge (optional)
     feats = _merge_nmco_csv_if_provided(feats, nmco_features_path)
+
     marker_labels_df["label"] = marker_labels_df["label"].astype(int)
     feats["label"] = feats["label"].astype(int)
 
-    # keep exactly one row per label after NMCO merge
     feats = feats.drop_duplicates(subset=["label"], keep="first").copy()
 
     marker_labels_df = marker_labels_df.merge(feats[["label"]], on="label", how="right")
+
     for c in marker_labels_df.columns:
         if c != "label":
             marker_labels_df[c] = marker_labels_df[c].fillna(False).astype(bool)
+
     feats = _reorder_output_columns(feats, params)
 
-    # Save nuclear features
     feats.to_csv(nf_csv, index=False)
-    
 
-    # marker labels output (optional)
     if write_marker_labels:
         ml_csv = os.path.join(seg_dir, "marker_labels.csv")
         marker_labels_df.to_csv(ml_csv, index=False)
+
         with open(os.path.join(seg_dir, "marker_labels.meta.json"), "w") as f:
             json.dump(thr_meta, f, indent=2)
 

@@ -1,0 +1,8 @@
+{
+  "area_min_px2": 300,
+  "area_max_px2": 1700,
+  "z_min": 4,
+  "vox_min": 8000,
+  "vox_max": 30000,
+  "iou_link": 0.35
+}

@@ -26,9 +26,80 @@ from skimage.measure import (
 try:
     from nmco.utils.run_nuclear_feature_extraction import run_nuclear_chromatin_feat_ext  # type: ignore
     _NMCO_AVAILABLE = True
-except Exception:
+    _NMCO_IMPORT_ERROR = None
+except Exception as exc:
     run_nuclear_chromatin_feat_ext = None  # type: ignore
     _NMCO_AVAILABLE = False
+    _NMCO_IMPORT_ERROR = exc
+
+
+def _install_nmco_compatibility_shims() -> None:
+    """Keep the pinned legacy NMCO release working with current dependencies."""
+    if not _NMCO_AVAILABLE:
+        return
+
+    # NMCO 0.1 still calls DataFrame.append(), removed in pandas 2.0.
+    if not hasattr(pd.DataFrame, "append"):
+        def _dataframe_append(
+            self,
+            other,
+            ignore_index: bool = False,
+            verify_integrity: bool = False,
+            sort: bool = False,
+        ):
+            if isinstance(other, dict):
+                other = pd.DataFrame([other])
+            elif isinstance(other, pd.Series):
+                other = other.to_frame().T
+            return pd.concat(
+                [self, other],
+                ignore_index=ignore_index,
+                verify_integrity=verify_integrity,
+                sort=sort,
+            )
+
+        pd.DataFrame.append = _dataframe_append  # type: ignore[attr-defined]
+
+    # NMCO 0.1 expects scipy.stats.mode(...)[0][0]. New SciPy returns a
+    # scalar for axis=None, so the second index raises
+    # "invalid index to scalar variable". Replace only NMCO's affected
+    # helper while preserving its feature names and calculations.
+    from nmco.nuclear_features import int_dist_features as nmco_int_dist  # type: ignore
+
+    current = nmco_int_dist.intensity_histogram_measures
+    if getattr(current, "_vaenuclei_scipy_mode_compat", False):
+        return
+
+    def _intensity_histogram_measures(regionmask: np.ndarray, intensity: np.ndarray):
+        values = intensity[regionmask]
+        mode_result = nmco_int_dist.stats.mode(
+            values,
+            axis=None,
+            keepdims=False,
+        )
+        mode_array = np.asarray(mode_result.mode)
+        mode_value = mode_array.item() if mode_array.size == 1 else mode_array.reshape(-1)[0]
+
+        feat = {
+            "int_min": np.percentile(values, 0),
+            "int_d25": np.percentile(values, 25),
+            "int_median": np.percentile(values, 50),
+            "int_d75": np.percentile(values, 75),
+            "int_max": np.percentile(values, 100),
+            "int_mean": np.mean(values),
+            "int_mode": mode_value,
+            "int_sd": np.std(values),
+            "kurtosis": float(nmco_int_dist.kurtosis(values.ravel())),
+            "skewness": float(nmco_int_dist.skew(values.ravel())),
+            "entropy": nmco_int_dist.shannon_entropy(intensity * regionmask),
+        }
+        return feat
+
+    _intensity_histogram_measures._vaenuclei_scipy_mode_compat = True  # type: ignore[attr-defined]
+    nmco_int_dist.intensity_histogram_measures = _intensity_histogram_measures
+
+
+_install_nmco_compatibility_shims()
 
 
 # =========================
@@ -1213,6 +1284,21 @@ def run_chromark_extraction(
     Returns:
       nuclear_features_df, marker_labels_df
     """
+    # NMCO is part of the requested feature panel, not an optional best-effort
+    # add-on, whenever params.use_nmco=True.  Check once before entering the
+    # per-cell loop; otherwise the loop's defensive exception handler can skip
+    # every cell and still leave behind an apparently valid empty CSV.
+    if params.use_nmco and (not _NMCO_AVAILABLE or run_nuclear_chromatin_feat_ext is None):
+        detail = (
+            f"{type(_NMCO_IMPORT_ERROR).__name__}: {_NMCO_IMPORT_ERROR}"
+            if _NMCO_IMPORT_ERROR is not None
+            else "unknown import error"
+        )
+        raise RuntimeError(
+            "NMCO was requested (params.use_nmco=True), but it is not importable "
+            f"in this Python environment. Original import error: {detail}"
+        ) from _NMCO_IMPORT_ERROR
+
     masks_root = os.path.join(seg_dir, "cell_patches", "masks")
     raw_root = os.path.join(seg_dir, "cell_patches", "raw_single_channel")
 

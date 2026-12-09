@@ -1,0 +1,48 @@
+# Local environments and Python/Jupyter caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+._*
+
+# Microscopy inputs, generated outputs, and trained models
+/data/*
+!/data/README.md
+/results/*
+!/results/README.md
+*.tif
+*.tiff
+*.nd2
+*.czi
+*.npy
+*.npz
+*.h5
+*.h5ad
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.pickle
+*.log
+/notebooks/**/*.csv
+/notebooks/**/*.png
+/notebooks/**/*.pdf
+/notebooks/**/*.json
+
+# Packaging and local scratch
+build/
+dist/

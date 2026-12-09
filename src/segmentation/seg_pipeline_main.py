@@ -131,7 +131,6 @@ def _run_chromark_features(seg_root: str, qc_passed_count: int, channel_mapping:
         ring_border_max_frac=0.33,
         z_min_run_len=3,
         posterior_cut=0.40,
-        enrichment_floor=0.03,
         coverage_frac_min=0.10,
         topk_for_fit=2,
         median_smooth_z=3,
